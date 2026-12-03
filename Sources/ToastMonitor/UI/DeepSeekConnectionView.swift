@@ -257,7 +257,8 @@ struct DeepSeekLoginWebView: NSViewRepresentable {
 
     static func allowsSubframe(_ url: URL?) -> Bool {
         guard let url else { return false }
-        return url.scheme?.lowercased() == "https" || url.absoluteString == "about:blank"
+        // about: and blob: frames inherit the parent's origin, so they open nothing new.
+        return ["https", "about", "blob"].contains(url.scheme?.lowercased() ?? "")
     }
 
     func makeCoordinator() -> Coordinator {

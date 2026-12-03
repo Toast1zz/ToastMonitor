@@ -28,6 +28,8 @@ final class DeepSeekBrowserSessionTests: XCTestCase {
     @MainActor func testSubframeNavigationRestrictsUnsafeSchemes() {
         XCTAssertTrue(DeepSeekLoginWebView.allowsSubframe(URL(string: "https://challenges.cloudflare.com/cdn-cgi/challenge")))
         XCTAssertTrue(DeepSeekLoginWebView.allowsSubframe(URL(string: "about:blank")))
+        XCTAssertTrue(DeepSeekLoginWebView.allowsSubframe(URL(string: "about:srcdoc")))
+        XCTAssertTrue(DeepSeekLoginWebView.allowsSubframe(URL(string: "blob:https://chat.deepseek.com/0b5c")))
         for blocked in ["http://example.com", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,hi"] {
             XCTAssertFalse(DeepSeekLoginWebView.allowsSubframe(URL(string: blocked)), "expected blocked: \(blocked)")
         }
