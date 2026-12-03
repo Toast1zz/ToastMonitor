@@ -34,37 +34,12 @@ enum KeychainStore {
         set { hookLock.lock(); defer { hookLock.unlock() }; _deleteImpl = newValue }
     }
 
-    // Most recent SecItem result, thread-safe, so clients can tell "not
-    // configured" (errSecItemNotFound) apart from "there but unreadable
-    // without asking the user" (see authorizationFailures) and surface an
-    // actionable message.
-    private static let statusLock = NSLock()
-    private static var _lastSecStatus: OSStatus = errSecSuccess
-    static private(set) var lastSecStatus: OSStatus {
-        get { statusLock.lock(); defer { statusLock.unlock() }; return _lastSecStatus }
-        set { statusLock.lock(); defer { statusLock.unlock() }; _lastSecStatus = newValue }
-    }
-    /// True when the last call failed because it was not allowed to ask the
-    /// user, rather than because the item is missing. With user interaction
-    /// suppressed, a locked keychain reports errSecInteractionNotAllowed and
-    /// an ACL that no longer trusts this build reports errSecAuthFailed;
-    /// both mean "configured, but unreadable right now".
-    static var lastWasInteractionNotAllowed: Bool {
-        Self.authorizationFailures.contains(lastSecStatus)
-    }
-
     /// Statuses that mean the item exists but this process was not allowed
     /// to decrypt it without asking the user.
     static let authorizationFailures: Set<OSStatus> = [
         errSecInteractionNotAllowed, errSecInteractionRequired,
         errSecAuthFailed, errSecUserCanceled,
     ]
-
-    private static func recordStatus(_ status: OSStatus) {
-        statusLock.lock()
-        _lastSecStatus = status
-        statusLock.unlock()
-    }
 
     // MARK: - Suppressing the authorization sheet
 
@@ -140,7 +115,6 @@ enum KeychainStore {
     static func setWithStatus(_ value: String, account: String, allowPrompt: Bool = false) -> (ok: Bool, status: OSStatus) {
         if let writeImpl {
             let status = writeImpl(value, account, allowPrompt)
-            recordStatus(status)
             return (status == errSecSuccess, status)
         }
         guard let data = value.data(using: .utf8) else { return (false, errSecParam) }
@@ -162,7 +136,6 @@ enum KeychainStore {
         // password recreates its ACL, which makes every newly signed local
         // build look like a different Keychain client and prompts again.
         let updated = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        recordStatus(updated)
         if updated == errSecSuccess { return (true, updated) }
         guard updated == errSecItemNotFound else { return (false, updated) }
 
@@ -170,13 +143,11 @@ enum KeychainStore {
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         let added = SecItemAdd(add as CFDictionary, nil)
-        recordStatus(added)
         if added == errSecSuccess { return (true, added) }
         // A concurrent writer may have created the item between the update
         // and add calls; preserve the same in-place semantics in that case.
         if added == errSecDuplicateItem {
             let retry = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-            recordStatus(retry)
             return (retry == errSecSuccess, retry)
         }
         return (false, added)
@@ -185,7 +156,6 @@ enum KeychainStore {
     static func getWithStatus(account: String, allowPrompt: Bool = false) -> (value: String?, status: OSStatus) {
         if let readImpl {
             let (status, value) = readImpl(account, allowPrompt)
-            recordStatus(status)
             return (status == errSecSuccess ? value : nil, status)
         }
         var query = query(account: account, allowPrompt: allowPrompt)
@@ -197,7 +167,6 @@ enum KeychainStore {
             return (status, result)
         }
         let (status, result) = allowPrompt ? withUserInteraction(read) : withoutUserInteraction(read)
-        recordStatus(status)
         guard status == errSecSuccess, let data = result as? Data else { return (nil, status) }
         return (String(data: data, encoding: .utf8), status)
     }
@@ -212,7 +181,6 @@ enum KeychainStore {
         let impl = deleteImpl
         let remove = { impl?(account, allowPrompt) ?? SecItemDelete(query as CFDictionary) }
         let status = allowPrompt ? withUserInteraction(remove) : withoutUserInteraction(remove)
-        recordStatus(status)
         return status == errSecSuccess || status == errSecItemNotFound
     }
 

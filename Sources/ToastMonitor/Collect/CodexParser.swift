@@ -141,8 +141,8 @@ enum CodexParser {
         let walMtime: Int64
     }
     private static let threadsLock = NSLock()
-    private static var threadsCache: (key: ThreadsCacheKey, value: [String: ThreadMeta])?
-    private static var lastEmittedThreadsKey: [UInt64: ThreadsCacheKey] = [:]
+    private nonisolated(unsafe) static var threadsCache: (key: ThreadsCacheKey, value: [String: ThreadMeta])?
+    private nonisolated(unsafe) static var lastEmittedThreadsKey: [UInt64: ThreadsCacheKey] = [:]
 
     static func resetCaches() {
         threadsLock.lock()

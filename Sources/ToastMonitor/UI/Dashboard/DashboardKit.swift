@@ -526,7 +526,7 @@ private struct OverlayScrollerStyle: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 
     final class Probe: NSView {
-        private var observer: NSObjectProtocol?
+        private nonisolated(unsafe) var observer: NSObjectProtocol?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()

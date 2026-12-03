@@ -1802,7 +1802,7 @@ final class Database: @unchecked Sendable {
         let needsCorrectionPass = setting("pricing_correction_applied") != Pricing.correctionRevision
             && !Pricing.correctedModels.isEmpty
         if needsCorrectionPass {
-            let corrected = Pricing.correctedModels.map { "model LIKE '\($0)'" }.joined(separator: " OR ")
+            let corrected = Pricing.correctedModels.map { _ in "model LIKE ?" }.joined(separator: " OR ")
             let correctionSelect = """
             SELECT id, model, input_tokens, output_tokens, cache_read, cache_write, tool, cost_quality, cache_write_1h,
                    pricing_version IS NOT NULL AND cost != 0
@@ -1816,6 +1816,9 @@ final class Database: @unchecked Sendable {
             var corrStmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, correctionSelect, -1, &corrStmt, nil) == SQLITE_OK else { return }
             sqlite3_bind_text(corrStmt, 1, (Pricing.correctionRevision as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            for (index, pattern) in Pricing.correctedModels.enumerated() {
+                sqlite3_bind_text(corrStmt, Int32(index + 2), (pattern as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            }
             collectRows(corrStmt)
             sqlite3_finalize(corrStmt)
         }
@@ -3316,82 +3319,85 @@ final class Database: @unchecked Sendable {
     }
 
     func restore(from source: String, beforeReplace: (() -> String?)? = nil) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        guard db != nil, source != dbPath else { return false }
-        let fm = FileManager.default
-        let workspace = fm.temporaryDirectory.appendingPathComponent("tm-restore-\(UUID().uuidString)")
-        do {
-            try fm.createDirectory(at: workspace, withIntermediateDirectories: true,
-                                   attributes: [.posixPermissions: 0o700])
-        } catch { return false }
-        defer { try? fm.removeItem(at: workspace) }
-        let candidatePath = workspace.appendingPathComponent("candidate.db").path
-        guard Self.copySQLite(from: source, to: candidatePath) else {
-            NSLog("[ToastMonitor] restore candidate copy failed")
-            return false
-        }
-        let candidate = Database()
-        candidate.dbPath = candidatePath
-        var inspection: OpaquePointer?
-        guard sqlite3_open_v2(candidatePath, &inspection, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
-            if let inspection { sqlite3_close(inspection) }
-            return false
-        }
-        candidate.db = inspection
-        let version = candidate.userVersion()
-        let tablesExist = Self.preMigrationRestoreTables.allSatisfy { !candidate.columnTypes(in: $0).isEmpty }
-        candidate.close()
-        guard (0...Self.schemaVersion).contains(version), tablesExist else {
-            NSLog("[ToastMonitor] restore source rejected: schema=%d tables=%d", version, tablesExist)
-            return false
-        }
-        candidate.openAt(candidatePath)
-        defer { candidate.close() }
-        let reference = Database.testInstance(path: workspace.appendingPathComponent("reference.db").path)
-        defer { reference.close() }
-        guard candidate.isUsable(comparedTo: reference) else { return false }
-        candidate.close()
+        let restored: Bool = {
+            lock.lock(); defer { lock.unlock() }
+            guard db != nil, source != dbPath else { return false }
+            let fm = FileManager.default
+            let workspace = fm.temporaryDirectory.appendingPathComponent("tm-restore-\(UUID().uuidString)")
+            do {
+                try fm.createDirectory(at: workspace, withIntermediateDirectories: true,
+                                       attributes: [.posixPermissions: 0o700])
+            } catch { return false }
+            defer { try? fm.removeItem(at: workspace) }
+            let candidatePath = workspace.appendingPathComponent("candidate.db").path
+            guard Self.copySQLite(from: source, to: candidatePath) else {
+                NSLog("[ToastMonitor] restore candidate copy failed")
+                return false
+            }
+            let candidate = Database()
+            candidate.dbPath = candidatePath
+            var inspection: OpaquePointer?
+            guard sqlite3_open_v2(candidatePath, &inspection, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+                if let inspection { sqlite3_close(inspection) }
+                return false
+            }
+            candidate.db = inspection
+            let version = candidate.userVersion()
+            let tablesExist = Self.preMigrationRestoreTables.allSatisfy { !candidate.columnTypes(in: $0).isEmpty }
+            candidate.close()
+            guard (0...Self.schemaVersion).contains(version), tablesExist else {
+                NSLog("[ToastMonitor] restore source rejected: schema=%d tables=%d", version, tablesExist)
+                return false
+            }
+            candidate.openAt(candidatePath)
+            defer { candidate.close() }
+            let reference = Database.testInstance(path: workspace.appendingPathComponent("reference.db").path)
+            defer { reference.close() }
+            guard candidate.isUsable(comparedTo: reference) else { return false }
+            candidate.close()
 
-        // Always stage an uncompressed SQLite copy inside `workspace` for
-        // in-place rollback: `beforeReplace` (DataMaintenance) returns a
-        // compressed `.db.lzfse` archive that sqlite3_open_v2 cannot read.
-        let rollbackPath = workspace.appendingPathComponent("pre-restore-rollback.db").path
-        guard backup(to: rollbackPath) else { return false }
-        if let beforeReplace {
-            guard beforeReplace() != nil else { return false }
-        } else {
-            let recovery = dbPath + ".pre-restore-\(UUID().uuidString).db"
-            guard backup(to: recovery) else { return false }
-        }
-        guard replaceContents(from: candidatePath) else {
-            NSLog("[ToastMonitor] restore replacement failed")
-            return false
-        }
-        close()
-        openLocked(dbPath)
-        guard isUsable(comparedTo: reference) else {
-            if db != nil {
-                let replaced = replaceContents(from: rollbackPath)
-                close()
-                if !replaced {
+            // Always stage an uncompressed SQLite copy inside `workspace` for
+            // in-place rollback: `beforeReplace` (DataMaintenance) returns a
+            // compressed `.db.lzfse` archive that sqlite3_open_v2 cannot read.
+            let rollbackPath = workspace.appendingPathComponent("pre-restore-rollback.db").path
+            guard backup(to: rollbackPath) else { return false }
+            if let beforeReplace {
+                guard beforeReplace() != nil else { return false }
+            } else {
+                let recovery = dbPath + ".pre-restore-\(UUID().uuidString).db"
+                guard backup(to: recovery) else { return false }
+            }
+            guard replaceContents(from: candidatePath) else {
+                NSLog("[ToastMonitor] restore replacement failed")
+                return false
+            }
+            close()
+            openLocked(dbPath)
+            guard isUsable(comparedTo: reference) else {
+                if db != nil {
+                    let replaced = replaceContents(from: rollbackPath)
+                    close()
+                    if !replaced {
+                        Self.replaceFilesFromRollback(rollbackPath: rollbackPath, dbPath: dbPath)
+                    }
+                } else {
                     Self.replaceFilesFromRollback(rollbackPath: rollbackPath, dbPath: dbPath)
                 }
-            } else {
-                Self.replaceFilesFromRollback(rollbackPath: rollbackPath, dbPath: dbPath)
+                openLocked(dbPath)
+                return false
             }
-            openLocked(dbPath)
-            return false
+            bumpDataVersion()
+            stateLock.lock(); _cacheScopeID &+= 1; stateLock.unlock()
+            PerfCollector.resetCaches()
+            AntigravityParser.resetCaches()
+            CodexParser.resetCaches()
+            return true
+        }()
+        if restored {
+            NotificationCenter.default.post(name: Self.didResetState, object: nil)
+            NotificationCenter.default.post(name: Self.subscriptionsDidChange, object: nil)
         }
-        bumpDataVersion()
-        stateLock.lock(); _cacheScopeID &+= 1; stateLock.unlock()
-        PerfCollector.resetCaches()
-        AntigravityParser.resetCaches()
-        CodexParser.resetCaches()
-        lock.unlock()
-        NotificationCenter.default.post(name: Self.didResetState, object: nil)
-        NotificationCenter.default.post(name: Self.subscriptionsDidChange, object: nil)
-        lock.lock()
-        return true
+        return restored
     }
 
     private static func replaceFilesFromRollback(rollbackPath: String, dbPath: String) {

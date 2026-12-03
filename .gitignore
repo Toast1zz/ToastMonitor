@@ -25,3 +25,4 @@ docs/CODEX-FIXES-*.md
 # External tool output & unrelated local work — never commit
 graphify-out/
 *.docx
+artifacts/ToastMonitor-Icon.zip

@@ -50,8 +50,8 @@ final class DeepSeekBillingClient: ObservableObject {
     private var task: Task<Void, Never>?
     private var connectionTask: Task<Void, Never>?
     private var timer: Timer?
-    private var observers: [NSObjectProtocol] = []
-    private var workspaceObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
     private var popoverVisible = false
     private var dashboardVisible = false
     private var failures = 0

@@ -144,8 +144,10 @@ final class SettingsWindowController: NSObject, NSToolbarDelegate {
             object: window,
             queue: .main
         ) { [weak self, weak window] _ in
-            guard let self, let window else { return }
-            self.releaseWindow(window)
+            MainActor.assumeIsolated {
+                guard let self, let window else { return }
+                self.releaseWindow(window)
+            }
         }
         self.window = window
         self.root = root

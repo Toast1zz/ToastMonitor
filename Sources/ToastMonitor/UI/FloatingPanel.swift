@@ -52,8 +52,8 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     private let panel: FloatingPanel
     private weak var statusItem: NSStatusItem?
-    private var observers: [NSObjectProtocol] = []
-    private var keyMonitor: Any?
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var keyMonitor: Any?
     private var naturalContentHeight: CGFloat
     private var desiredHeight: CGFloat
 
@@ -148,12 +148,12 @@ final class PanelController: NSObject, NSWindowDelegate {
             object: nil,
             queue: .main
         ) { [weak self] note in
+            let resignedWindowID = (note.object as? NSWindow).map(ObjectIdentifier.init)
             MainActor.assumeIsolated {
                 guard let self, self.panel.isVisible,
                       Self.dismissOnResign else { return }
-                let resignedWindow = note.object as? NSWindow
-                let isOwnWindow = resignedWindow === self.panel
-                    || self.panel.childWindows?.contains(where: { $0 === resignedWindow }) == true
+                let isOwnWindow = resignedWindowID == ObjectIdentifier(self.panel)
+                    || self.panel.childWindows?.contains(where: { ObjectIdentifier($0) == resignedWindowID }) == true
                 guard isOwnWindow else { return }
                 // Let the status button's action own the toggle; closing here
                 // first would turn the same click into an immediate reopen.

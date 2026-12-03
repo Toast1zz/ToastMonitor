@@ -38,7 +38,7 @@ enum ClaudeCLIRefresher {
     private static let renewedCheckInterval: TimeInterval = 3
     private static let gate = CLIRenewalGate()
 
-    private static var attempt = 0
+    private nonisolated(unsafe) static var attempt = 0
     private static let lock = NSLock()
 
     /// `--tools ""` disables the tool list. The probe still uses the user's

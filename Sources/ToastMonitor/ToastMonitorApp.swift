@@ -251,10 +251,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let log = lines.joined(separator: "\n")
             let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("ToastMonitor", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
             let outURL = dir.appendingPathComponent("probe.log")
-            try? log.write(to: outURL, atomically: true, encoding: .utf8)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outURL.path)
+            _ = writePrivateDiagnosticsFile(Data(log.utf8), to: outURL.path)
             print(log)
             exit(0)
         }

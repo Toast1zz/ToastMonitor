@@ -25,6 +25,15 @@ final class DeepSeekBrowserSessionTests: XCTestCase {
         XCTAssertFalse(DeepSeekLoginWebView.isPlatformOrigin(URL(string: "https://accounts.google.com")))
     }
 
+    @MainActor func testSubframeNavigationRestrictsUnsafeSchemes() {
+        XCTAssertTrue(DeepSeekLoginWebView.allowsSubframe(URL(string: "https://challenges.cloudflare.com/cdn-cgi/challenge")))
+        XCTAssertTrue(DeepSeekLoginWebView.allowsSubframe(URL(string: "about:blank")))
+        for blocked in ["http://example.com", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,hi"] {
+            XCTAssertFalse(DeepSeekLoginWebView.allowsSubframe(URL(string: blocked)), "expected blocked: \(blocked)")
+        }
+        XCTAssertFalse(DeepSeekLoginWebView.allowsSubframe(nil))
+    }
+
     func testScriptsOnlyReadActiveDeepSeekTabAndNeverEnumerateProfiles() {
         for browser in DeepSeekBrowserSession.Browser.allCases {
             let script = DeepSeekBrowserSession.script(for: browser)

@@ -255,6 +255,11 @@ struct DeepSeekLoginWebView: NSViewRepresentable {
             && (url.port == nil || url.port == 443) && url.user == nil && url.password == nil
     }
 
+    static func allowsSubframe(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        return url.scheme?.lowercased() == "https" || url.absoluteString == "about:blank"
+    }
+
     func makeCoordinator() -> Coordinator {
         Coordinator(onToken: onToken, onError: onError, onBrowserRequired: onBrowserRequired)
     }
@@ -312,9 +317,13 @@ struct DeepSeekLoginWebView: NSViewRepresentable {
             }
         }
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            guard navigationAction.targetFrame?.isMainFrame != false else { decisionHandler(.allow); return }
-            switch DeepSeekLoginWebView.route(navigationAction.request.url, newWindow: navigationAction.targetFrame == nil) {
+                     decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+            let url = navigationAction.request.url
+            guard navigationAction.targetFrame?.isMainFrame != false else {
+                decisionHandler(DeepSeekLoginWebView.allowsSubframe(url) ? .allow : .cancel)
+                return
+            }
+            switch DeepSeekLoginWebView.route(url, newWindow: navigationAction.targetFrame == nil) {
             case .allow: decisionHandler(.allow)
             case .browser:
                 decisionHandler(.cancel)
@@ -338,7 +347,7 @@ struct DeepSeekLoginWebView: NSViewRepresentable {
         }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { readToken() }
         func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
-                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+                     decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
             if navigationResponse.isForMainFrame, let response = navigationResponse.response as? HTTPURLResponse,
                response.statusCode >= 400 {
                 onError("DeepSeek sign-in returned HTTP \(response.statusCode). Platform Session remains available.")

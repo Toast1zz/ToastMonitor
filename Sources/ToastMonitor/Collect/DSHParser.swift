@@ -81,7 +81,7 @@ enum DSHParser {
     }
 
     private static let listLock = NSLock()
-    private static var listCache: SessionListCache?
+    private nonisolated(unsafe) static var listCache: SessionListCache?
 
     /// Lists session transcripts under `sessions/`: depth ≤ 3
     /// (`sessions/--<cwd>--/session-<id>/session[.vN].jsonl[.zstd]`), one

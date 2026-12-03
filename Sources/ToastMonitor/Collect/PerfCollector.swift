@@ -25,7 +25,8 @@ import SQLite3
 enum PerfCollector {
     static let interval: CFAbsoluteTime = 60
     static let didUpdate = Notification.Name("ToastMonitorPerfDidUpdate")
-    private static var lastRun: CFAbsoluteTime = 0
+    private static let runLock = NSLock()
+    private nonisolated(unsafe) static var lastRun: CFAbsoluteTime = 0
 
     private static func sameCursor(_ lhs: (size: Int64, identity: Int64)?,
                                    _ rhs: (size: Int64, identity: Int64)?) -> Bool {
@@ -36,8 +37,12 @@ enum PerfCollector {
     static func maybeRun(claudeFiles: [String], codexFiles: [String], ompFiles: [String],
                          database: Database = .shared) {
         let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastRun >= interval else { return }
-        lastRun = now
+        let shouldRun = runLock.withLock {
+            guard now - lastRun >= interval else { return false }
+            lastRun = now
+            return true
+        }
+        guard shouldRun else { return }
         let beforeVersion = database.dataVersionKey()
         // The first run backfills every transcript; spread that over
         // several runs so one tick never holds the collector for long.
