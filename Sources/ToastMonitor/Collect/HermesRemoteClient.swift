@@ -16,8 +16,8 @@ import Darwin
 ///
 /// Event IDs provide idempotency; timestamp watermarks are retained only for
 /// diagnostics and never exclude a valid per-turn event.
-final class HermesRemoteClient: ObservableObject {
-    nonisolated(unsafe) static let shared = HermesRemoteClient()
+final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
+    static let shared = HermesRemoteClient()
     static let maxFeedURLLength = 2_048
     static let maxFeedBytes = 10_000_000
     static let maxFeedRows = 50_000
@@ -128,7 +128,9 @@ final class HermesRemoteClient: ObservableObject {
         if !remoteSourcesEnabled {
             clearRemoteHealth()
         }
-        lastPoll = 0
+        queue.async { [weak self] in
+            self?.lastPoll = 0
+        }
         updateForeground()
         if remoteSourcesEnabled {
             poll()
@@ -226,7 +228,7 @@ final class HermesRemoteClient: ObservableObject {
 
     /// The poll body. Runs on the serial queue only (see `poll`).
     private func pollEnqueued(completion: (@MainActor @Sendable () -> Void)?) {
-        func finish() {
+        let finish: @Sendable () -> Void = {
             guard let completion else { return }
             Task { @MainActor in completion() }
         }
@@ -311,7 +313,7 @@ final class HermesRemoteClient: ObservableObject {
     }
 
     private func publishStatus(reportErrorToHealth: Bool = true,
-                               _ update: @escaping (inout SyncStatus) -> Void) {
+                               _ update: @escaping @Sendable (inout SyncStatus) -> Void) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             update(&self.status)
@@ -680,21 +682,24 @@ final class HermesRemoteClient: ObservableObject {
             publishStatus { $0.error = "Import transaction failed, watermark not advanced" }
             return
         }
+        let finalInsertedTurnCount = insertedTurnCount
+        let finalImportedByTool = importedByTool
+        let finalSeenRemoteTools = seenRemoteTools
         let ignoredRows = unknownTools + malformedRows
         let errorText = ignoredRows > 0 ? "\(ignoredRows) invalid/unknown rows ignored" : nil
         let syncTime = Int64(Date().timeIntervalSince1970)
-        if insertedTurnCount > 0 {
+        if finalInsertedTurnCount > 0 {
             database.setSetting("last_scan_heartbeat", "\(syncTime)")
             database.backfillCosts()
         }
         publishStatus(reportErrorToHealth: false) {
             $0.lastSync = syncTime
-            $0.lastRows = insertedTurnCount
+            $0.lastRows = finalInsertedTurnCount
             $0.error = errorText
         }
         Task { @MainActor in
-            for tool in seenRemoteTools {
-                let imported = importedByTool[tool] ?? 0
+            for tool in finalSeenRemoteTools {
+                let imported = finalImportedByTool[tool] ?? 0
                 if imported > 0 {
                     SourceHealthHub.shared.record(tool: tool, rows: imported, failed: 0,
                                                   durationMs: 0, error: nil)
@@ -703,10 +708,10 @@ final class HermesRemoteClient: ObservableObject {
                 }
             }
             // Always record the remote-feed outcome so recovery clears prior errors.
-            SourceHealthHub.shared.record(tool: "remote-feed", rows: insertedTurnCount,
+            SourceHealthHub.shared.record(tool: "remote-feed", rows: finalInsertedTurnCount,
                                           failed: ignoredRows, durationMs: 0,
                                           error: errorText)
-            if insertedTurnCount > 0 {
+            if finalInsertedTurnCount > 0 {
                 NotificationCenter.default.post(name: CollectorEngine.didCollect, object: nil)
             }
         }

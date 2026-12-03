@@ -9,9 +9,9 @@ final class WindowManager {
     private var window: NSWindow?
     private var toolbarController: DashboardToolbarController?
     private var pageController: DashboardPageController?
-    private var closeObserver: NSObjectProtocol?
-    private var appVisibilityObservers: [NSObjectProtocol] = []
-    private var windowVisibilityObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var closeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var appVisibilityObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var windowVisibilityObservers: [NSObjectProtocol] = []
     private var lastTab: DashboardView.Tab = .overview
     var activatesAppOnShow = true
 
@@ -584,7 +584,7 @@ final class DashboardPageController: NSViewController {
     private let tabState: DashboardTabState
     private var hosts: [DashboardView.Tab: NSViewController] = [:]
     private weak var visibleHost: NSViewController?
-    private var keyMonitor: Any?
+    private nonisolated(unsafe) var keyMonitor: Any?
     var selectionDidChange: ((DashboardView.Tab) -> Void)?
 
     init(initialTab: DashboardView.Tab) {

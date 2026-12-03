@@ -257,7 +257,7 @@ struct SubscriptionSettingsSection: View {
 
     /// Defensive persistence: if the edit context lost its id, match by
     /// (name, startDate) so saving an edit never inserts a duplicate row.
-    private static func persist(_ sub: Database.Subscription) -> Bool {
+    private nonisolated static func persist(_ sub: Database.Subscription) -> Bool {
         var s = sub
         if s.id <= 0 {
             let existing = Database.shared.subscriptions().first { row in

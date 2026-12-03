@@ -25,8 +25,8 @@ final class CodexBillingModeCoordinator {
     }
 
     @discardableResult
-    func set(_ value: String, restoreSelection: @escaping @MainActor (String) -> Void,
-             completion: @escaping @MainActor () -> Void = {}) -> Bool {
+    func set(_ value: String, restoreSelection: @escaping @MainActor @Sendable (String) -> Void,
+             completion: @escaping @MainActor @Sendable () -> Void = {}) -> Bool {
         let previousSelection = latestSelection ?? (database.setting("codex_billing_mode") ?? "api")
         guard value != previousSelection else { return false }
         latestSelection = value
@@ -35,7 +35,7 @@ final class CodexBillingModeCoordinator {
         let database = self.database
         queue.async { [weak self] in
             let saved = database.setSetting("codex_billing_mode", value)
-            DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard saved else {
                     if self.generation == requestGeneration {

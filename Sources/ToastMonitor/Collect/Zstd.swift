@@ -19,8 +19,8 @@ enum Zstd {
     // MARK: - CLI discovery (cached)
 
     private static let lock = NSLock()
-    private static var checked = false
-    private static var cachedExecutable: String?
+    private nonisolated(unsafe) static var checked = false
+    private nonisolated(unsafe) static var cachedExecutable: String?
 
     /// Locations independent of the caller's `PATH`, tried after a PATH hit.
     private static let fixedCandidates = [
@@ -71,7 +71,7 @@ enum Zstd {
     /// Small results can be reused during a full-rescan metadata/fold pass.
     /// Incremental scans begin at the next unconsumed frame, so they do not
     /// depend on retaining already committed frame results.
-    private static let cache: NSCache<NSString, NSData> = {
+    private nonisolated(unsafe) static let cache: NSCache<NSString, NSData> = {
         let cache = NSCache<NSString, NSData>()
         cache.totalCostLimit = 16 * 1024 * 1024
         cache.countLimit = 8

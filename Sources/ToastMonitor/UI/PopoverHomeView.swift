@@ -578,7 +578,8 @@ struct PopoverHomeView: View {
             if fm.fileExists(atPath: DSHParser.projCachePath)
                 || !DSHParser.listSessionFiles().isEmpty { tools.append(.dsh) }
             if fm.fileExists(atPath: AntigravityParser.conversationsDir) { tools.append(.antigravity) }
-            DispatchQueue.main.async { detectedTools = tools }
+            let detected = tools
+            DispatchQueue.main.async { detectedTools = detected }
         }
     }
 

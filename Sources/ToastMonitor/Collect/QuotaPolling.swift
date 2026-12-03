@@ -37,6 +37,7 @@ struct RefreshBackoff {
 /// Refresh timer for a quota client: the foreground cadence while the
 /// popover or dashboard is visible, the background cadence otherwise, and an
 /// immediate refresh when either becomes visible or the Mac wakes. Main thread only.
+@MainActor
 final class ForegroundPoller {
     private var popoverVisible = false
     private var dashboardVisible = false
@@ -44,31 +45,35 @@ final class ForegroundPoller {
     private var timer: Timer?
     private var tick: (() -> Void)?
     private var onWake: (() -> Void)?
-    private var observers: [NSObjectProtocol] = []
-    private var workspaceObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
 
     init() {
         for name in [TMNotifications.popoverVisibility, TMNotifications.dashboardVisibility] {
             let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                guard let self else { return }
                 let visible = (note.object as? Bool) ?? false
-                if name == TMNotifications.popoverVisibility {
-                    self.popoverVisible = visible
-                } else {
-                    self.dashboardVisible = visible
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if name == TMNotifications.popoverVisibility {
+                        self.popoverVisible = visible
+                    } else {
+                        self.dashboardVisible = visible
+                    }
+                    self.update()
                 }
-                self.update()
             }
             observers.append(token)
         }
         let wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self, self.tick != nil else { return }
-            if let onWake = self.onWake {
-                onWake()
-            } else if self.foreground {
-                self.tick?()
+            MainActor.assumeIsolated {
+                guard let self, self.tick != nil else { return }
+                if let onWake = self.onWake {
+                    onWake()
+                } else if self.foreground {
+                    self.tick?()
+                }
             }
         }
         workspaceObservers.append(wakeToken)
@@ -99,7 +104,9 @@ final class ForegroundPoller {
         foreground = fg
         timer?.invalidate()
         let t = Timer(timeInterval: TMRefreshPolicy.quotaInterval(foreground: fg), repeats: true) { [weak self] _ in
-            self?.tick?()
+            MainActor.assumeIsolated {
+                self?.tick?()
+            }
         }
         t.tolerance = TMRefreshPolicy.quotaInterval(foreground: fg) * 0.1
         RunLoop.main.add(t, forMode: .common)
