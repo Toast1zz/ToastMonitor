@@ -32,6 +32,15 @@ struct PerformanceView: View {
     /// Providers left out of the view, one per line. Hidden rather than
     /// shown, so a provider used for the first time appears on its own.
     @AppStorage("performance.hiddenProviders") private var hiddenProvidersRaw = ""
+    @AppStorage("performance.speedMode") private var speedModeRaw = SpeedMode.streaming.rawValue
+
+    private var speedMode: SpeedMode {
+        SpeedMode(rawValue: speedModeRaw) ?? .streaming
+    }
+
+    private var speedModeBinding: Binding<SpeedMode> {
+        Binding(get: { speedMode }, set: { speedModeRaw = $0.rawValue })
+    }
 
     enum SortColumn {
         case speed, firstToken, ttftP90, calls
@@ -51,9 +60,17 @@ struct PerformanceView: View {
         /// Fixed by call rank, so a line keeps its color while others come and go.
         let color: Color
         let tokensPerSecond: Double?
+        let endToEndTokensPerSecond: Double?
         let ttftMs: Double?
         let ttftP90Ms: Double?
         let calls: Int
+
+        func speed(for mode: SpeedMode) -> Double? {
+            switch mode {
+            case .streaming: return tokensPerSecond
+            case .endToEnd: return endToEndTokensPerSecond
+            }
+        }
     }
 
     struct ChartPoint: Identifiable, Sendable {
@@ -68,11 +85,19 @@ struct PerformanceView: View {
         let range: Range
         let rows: [ModelRow]
         let speedPoints: [ChartPoint]
+        let endToEndSpeedPoints: [ChartPoint]
         let ttftPoints: [ChartPoint]
         /// Providers in this range: most calls first, "Other" last.
         let providers: [String]
         let calls: Int
         let xDomain: ClosedRange<Date>
+
+        func speedPoints(for mode: SpeedMode) -> [ChartPoint] {
+            switch mode {
+            case .streaming: return speedPoints
+            case .endToEnd: return endToEndSpeedPoints
+            }
+        }
     }
 
     private struct ChartRenderState {
@@ -99,7 +124,9 @@ struct PerformanceView: View {
             controlBar
             if let data, !data.rows.isEmpty {
                 summary(renderState)
-                DashCard(metric == .speed ? "Output Speed" : "Time to First Token",
+                DashCard(metric == .speed
+                         ? (speedMode == .streaming ? "Output Speed" : "End-to-End Speed")
+                         : "Time to First Token",
                          trailing: { providerPills(data) }) {
                     VStack(alignment: .leading, spacing: 12) {
                         chart(data, state: renderState)
@@ -135,6 +162,7 @@ struct PerformanceView: View {
             }
         }
         .onChange(of: metric) { _ in rebuildRenderState() }
+        .onChange(of: speedModeRaw) { _ in rebuildRenderState() }
         .onChange(of: hiddenProvidersRaw) { _ in rebuildRenderState() }
         .alert("Export failed", isPresented: Binding(
             get: { exportError != nil },
@@ -149,6 +177,9 @@ struct PerformanceView: View {
         HStack(alignment: .center, spacing: 12) {
             DashSegmented(selection: $metric, options: Metric.allCases,
                           title: { $0.rawValue }, accessibilityName: "Metric")
+            DashSegmented(selection: speedModeBinding, options: SpeedMode.allCases,
+                          title: { $0.rawValue }, accessibilityName: "Speed mode")
+                .help("Streaming: first token to last token. End-to-End: request to last token, including wait and thinking.")
             Spacer(minLength: 8)
             if isLoading, data != nil {
                 ProgressView().controlSize(.small)
@@ -168,10 +199,11 @@ struct PerformanceView: View {
 
     private func summary(_ state: ChartRenderState) -> some View {
         DashMetricRow {
-            let speed = state.shownRows.first { $0.tokensPerSecond != nil }
+            let speed = state.shownRows.first { $0.speed(for: speedMode) != nil }
             let first = state.shownRows.first { $0.ttftMs != nil }
-            DashMetric(label: speed.map { "Speed · \($0.model)" } ?? "Speed",
-                       value: Self.speedText(speed?.tokensPerSecond))
+            let speedPrefix = speedMode == .streaming ? "Speed" : "E2E Speed"
+            DashMetric(label: speed.map { "\(speedPrefix) · \($0.model)" } ?? speedPrefix,
+                       value: Self.speedText(speed?.speed(for: speedMode)))
             DashMetric(label: first.map { "First Token · \($0.model)" } ?? "First Token",
                        value: Self.ttftText(first?.ttftMs))
             DashMetric(label: "Measured Calls", value: Format.count(Int64(state.visibleCalls)))
@@ -220,7 +252,7 @@ struct PerformanceView: View {
         let shownRows = data.rows.filter { !hidden.contains($0.provider) }
         let models = shownRows.map(\.model)
         let shownSet = Set(models)
-        let points = (metric == .speed ? data.speedPoints : data.ttftPoints)
+        let points = (metric == .speed ? data.speedPoints(for: speedMode) : data.ttftPoints)
             .filter { shownSet.contains($0.model) }
         let byDay = Dictionary(grouping: points, by: \.day)
         let colorsByModel = Dictionary(uniqueKeysWithValues: shownRows.map { ($0.model, $0.color) })
@@ -256,7 +288,8 @@ struct PerformanceView: View {
                 providerByModel[model] = provider
             }
             return PerfPoint(day: raw.day, tool: raw.tool, model: model,
-                             ttftMs: raw.ttftMs, tokensPerSecond: raw.tokensPerSecond)
+                             ttftMs: raw.ttftMs, tokensPerSecond: raw.tokensPerSecond,
+                             endToEndTokensPerSecond: raw.endToEndTokensPerSecond)
         }
         var callsByProvider: [String: Int] = [:]
         for p in points {
@@ -265,14 +298,20 @@ struct PerformanceView: View {
         }
         var callsByModel: [String: Int] = [:]
         var speedByModel: [String: [Double]] = [:]
+        var e2eSpeedByModel: [String: [Double]] = [:]
         var ttftByModel: [String: [Double]] = [:]
         var speedByDay: [Int64: [String: [Double]]] = [:]
+        var e2eSpeedByDay: [Int64: [String: [Double]]] = [:]
         var ttftByDay: [Int64: [String: [Double]]] = [:]
         for p in points {
             callsByModel[p.model, default: 0] += 1
             if let v = p.tokensPerSecond {
                 speedByModel[p.model, default: []].append(v)
                 speedByDay[p.day, default: [:]][p.model, default: []].append(v)
+            }
+            if let v = p.endToEndTokensPerSecond {
+                e2eSpeedByModel[p.model, default: []].append(v)
+                e2eSpeedByDay[p.day, default: [:]][p.model, default: []].append(v)
             }
             if let v = p.ttftMs {
                 ttftByModel[p.model, default: []].append(v)
@@ -307,11 +346,13 @@ struct PerformanceView: View {
                 ModelRow(model: model, provider: providerByModel[model] ?? ModelProvider.other,
                          color: colors[model] ?? TMDesign.accent,
                          tokensPerSecond: PerfStats.median(speedByModel[model] ?? []),
+                         endToEndTokensPerSecond: PerfStats.median(e2eSpeedByModel[model] ?? []),
                          ttftMs: PerfStats.median(ttftByModel[model] ?? []),
                          ttftP90Ms: PerfStats.percentile(ttftByModel[model] ?? [], p: 0.90),
                          calls: callsByModel[model] ?? 0)
             },
             speedPoints: series(speedByDay),
+            endToEndSpeedPoints: series(e2eSpeedByDay),
             ttftPoints: series(ttftByDay),
             providers: providers,
             calls: points.count,
@@ -641,11 +682,12 @@ struct PerformanceView: View {
 
     /// Rows in the chosen order. Models without a figure for the sorted
     /// column go last either way; ties keep the call ranking.
-    static func sorted(_ rows: [ModelRow], by sort: TableSort?) -> [ModelRow] {
+    static func sorted(_ rows: [ModelRow], by sort: TableSort?,
+                       speedMode: SpeedMode = .streaming) -> [ModelRow] {
         guard let sort else { return rows }
         func value(_ r: ModelRow) -> Double? {
             switch sort.column {
-            case .speed: return r.tokensPerSecond
+            case .speed: return r.speed(for: speedMode)
             case .firstToken: return r.ttftMs
             case .ttftP90: return r.ttftP90Ms
             case .calls: return Double(r.calls)
@@ -714,7 +756,7 @@ struct PerformanceView: View {
                 .padding(.horizontal, 6)
                 .frame(height: Self.headerHeight, alignment: .top)
 
-                ForEach(Self.sorted(rows, by: sort), id: \.model) { r in
+                ForEach(Self.sorted(rows, by: sort, speedMode: speedMode), id: \.model) { r in
                     let isHighlighted = activeHighlightModel == r.model
                     Divider()
                     HStack(spacing: 20) {
@@ -730,7 +772,7 @@ struct PerformanceView: View {
                             .foregroundStyle(TMDesign.quiet)
                             .lineLimit(1)
                             .frame(width: 92, alignment: .leading)
-                        Text(Self.speedText(r.tokensPerSecond))
+                        Text(Self.speedText(r.speed(for: speedMode)))
                             .font(TMType.medium(TMType.body))
                             .frame(width: 78, alignment: .trailing)
                         Text(Self.ttftText(r.ttftMs))
@@ -780,15 +822,16 @@ struct PerformanceView: View {
 
     private func exportCSV() {
         guard let data else { return }
-        let rows = Self.sorted(renderState.shownRows, by: sort)
+        let rows = Self.sorted(renderState.shownRows, by: sort, speedMode: speedMode)
         guard !rows.isEmpty else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "ToastMonitor-Performance-\(data.range.rawValue.replacingOccurrences(of: " ", with: "-")).csv"
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        var lines = ["range,model,provider,calls,speed_median_tok_s,ttft_median_ms,ttft_p90_ms"]
+        var lines = ["range,model,provider,calls,speed_median_tok_s,e2e_speed_median_tok_s,ttft_median_ms,ttft_p90_ms"]
         for row in rows {
             let speed = row.tokensPerSecond.map { String(format: "%.2f", $0) } ?? ""
+            let e2eSpeed = row.endToEndTokensPerSecond.map { String(format: "%.2f", $0) } ?? ""
             let ttft = row.ttftMs.map { String(format: "%.1f", $0) } ?? ""
             let p90 = row.ttftP90Ms.map { String(format: "%.1f", $0) } ?? ""
             lines.append([
@@ -797,6 +840,7 @@ struct PerformanceView: View {
                 UsageAnalysisView.csvField(row.provider),
                 "\(row.calls)",
                 speed,
+                e2eSpeed,
                 ttft,
                 p90,
             ].joined(separator: ","))

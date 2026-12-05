@@ -167,10 +167,11 @@ final class WindowManager {
         }
     }
 
-    private static let defaultContentSize = NSSize(width: 980, height: 680)
-    /// Minimum usable dashboard width/height; allows laptop split-screen while
-    /// preserving card readability.
-    private static let minimumContentSize = NSSize(width: 820, height: 640)
+    private static let defaultContentSize = NSSize(width: 1040, height: 780)
+    /// Minimum usable dashboard width/height; keeps the original ~1.28:1
+    /// landscape proportion while preserving card readability and full bottom
+    /// margin on Performance and Analysis.
+    private static let minimumContentSize = NSSize(width: 960, height: 750)
     private static let titlebarAllowance: CGFloat = 32
 
     func show(tab: DashboardView.Tab? = nil) {

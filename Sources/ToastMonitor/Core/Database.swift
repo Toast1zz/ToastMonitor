@@ -4047,7 +4047,13 @@ final class Database: @unchecked Sendable {
                          AND first_ms - request_ms < 300000
                     THEN first_ms - request_ms END,
                CASE WHEN output_tokens >= ? AND last_ms - first_ms >= ?
-                    THEN output_tokens * 1000.0 / (last_ms - first_ms) END
+                    THEN output_tokens * 1000.0 / (last_ms - first_ms) END,
+               CASE WHEN output_tokens >= ? AND request_ms IS NOT NULL
+                         AND first_ms >= request_ms
+                         AND first_ms - request_ms < 300000
+                         AND last_ms >= first_ms
+                         AND last_ms - request_ms >= ?
+                    THEN output_tokens * 1000.0 / (last_ms - request_ms) END
         FROM perf_samples
         WHERE first_ms >= ? AND COALESCE(model, '') <> '<synthetic>';
         """
@@ -4056,18 +4062,23 @@ final class Database: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int64(stmt, 1, PerfStats.minOutputTokens)
         sqlite3_bind_int64(stmt, 2, PerfStats.minGenerationMs)
-        sqlite3_bind_int64(stmt, 3, sinceMs)
+        sqlite3_bind_int64(stmt, 3, PerfStats.minOutputTokens)
+        sqlite3_bind_int64(stmt, 4, PerfStats.minGenerationMs)
+        sqlite3_bind_int64(stmt, 5, sinceMs)
         var out: [PerfPoint] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let rawTTFT = sqlite3_column_type(stmt, 3) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 3)
             let ttft = rawTTFT.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
             let rawTPS = sqlite3_column_type(stmt, 4) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 4)
             let tps = rawTPS.flatMap { $0.isFinite && $0 > 0 && $0 <= 1_000_000 ? $0 : nil }
-            guard ttft != nil || tps != nil else { continue }
+            let rawE2ETPS = sqlite3_column_type(stmt, 5) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 5)
+            let e2eTPS = rawE2ETPS.flatMap { $0.isFinite && $0 > 0 && $0 <= 1_000_000 ? $0 : nil }
+            guard ttft != nil || tps != nil || e2eTPS != nil else { continue }
             out.append(PerfPoint(day: sqlite3_column_int64(stmt, 0),
                                  tool: SQLiteText.column(stmt, 1) ?? "",
                                  model: SQLiteText.column(stmt, 2) ?? "",
-                                 ttftMs: ttft, tokensPerSecond: tps))
+                                 ttftMs: ttft, tokensPerSecond: tps,
+                                 endToEndTokensPerSecond: e2eTPS))
         }
         return out
     }

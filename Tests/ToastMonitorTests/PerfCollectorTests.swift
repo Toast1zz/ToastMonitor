@@ -300,4 +300,65 @@ final class PerfCollectorTests: XCTestCase {
         XCTAssertEqual(byP90.first?.model, "GPT-6 Sol")
         XCTAssertEqual(byP90.last?.model, "Custom Local Model", "nil TTFT P90 sorts last")
     }
+
+    func testEndToEndSpeedIncludesPreFirstTokenWaitAndGuardsStaleRequests() throws {
+        // 10s wait + 2s stream of 600 tokens -> 300 tok/s streaming, 50 tok/s end-to-end.
+        let burst = PerfSample(tool: .antigravity, key: "burst", model: "gemini-4-hydrogen",
+                               requestMs: base, firstTokenMs: base + 10_000, lastMs: base + 12_000,
+                               outputTokens: 600)
+        // Missing request_ms -> streaming only, no end-to-end.
+        let noRequest = PerfSample(tool: .claude, key: "noreq", model: "claude-opus-5-5",
+                                   requestMs: nil, firstTokenMs: base + 1_000, lastMs: base + 6_000,
+                                   outputTokens: 500)
+        // Stale request_ms (>= 300s before first token) -> excluded from end-to-end just like TTFT.
+        let stale = PerfSample(tool: .codex, key: "stale", model: "gpt-6-sol",
+                               requestMs: base - 300_000, firstTokenMs: base, lastMs: base + 5_000,
+                               outputTokens: 500)
+        XCTAssertTrue(db.upsertPerfSamples([burst, noRequest, stale]))
+
+        let byModel = Dictionary(uniqueKeysWithValues: db.perfPoints(days: 1).map { ($0.model, $0) })
+
+        let burstPoint = try XCTUnwrap(byModel["gemini-4-hydrogen"])
+        XCTAssertEqual(try XCTUnwrap(burstPoint.tokensPerSecond), 300, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(burstPoint.endToEndTokensPerSecond), 50, accuracy: 0.001)
+
+        let noReqPoint = try XCTUnwrap(byModel["claude-opus-5-5"])
+        XCTAssertEqual(try XCTUnwrap(noReqPoint.tokensPerSecond), 100, accuracy: 0.001)
+        XCTAssertNil(noReqPoint.endToEndTokensPerSecond)
+
+        let stalePoint = try XCTUnwrap(byModel["gpt-6-sol"])
+        XCTAssertEqual(try XCTUnwrap(stalePoint.tokensPerSecond), 100, accuracy: 0.001)
+        XCTAssertNil(stalePoint.ttftMs)
+        XCTAssertNil(stalePoint.endToEndTokensPerSecond)
+    }
+
+    @MainActor
+    func testPerformanceViewSpeedModeSortAndSeries() throws {
+        let dayKey = PerformanceView.dayKey(for: Date())
+        let points = [
+            // Fast burst, slow end-to-end
+            PerfPoint(day: dayKey, tool: "antigravity", model: "gemini-4-hydrogen",
+                      ttftMs: 10_000, tokensPerSecond: 300, endToEndTokensPerSecond: 40),
+            // Steady streaming, faster end-to-end
+            PerfPoint(day: dayKey, tool: "claude", model: "claude-opus-5-5",
+                      ttftMs: 1_000, tokensPerSecond: 90, endToEndTokensPerSecond: 75),
+        ]
+        let built = PerformanceView.build(points, range: .d7)
+        XCTAssertEqual(built.speedPoints(for: .streaming).count, 2)
+        XCTAssertEqual(built.speedPoints(for: .endToEnd).count, 2)
+
+        let byStreaming = PerformanceView.sorted(
+            built.rows,
+            by: .init(column: .speed, ascending: false),
+            speedMode: .streaming
+        )
+        XCTAssertEqual(byStreaming.first?.model, "Gemini 4 Hydrogen")
+
+        let byEndToEnd = PerformanceView.sorted(
+            built.rows,
+            by: .init(column: .speed, ascending: false),
+            speedMode: .endToEnd
+        )
+        XCTAssertEqual(byEndToEnd.first?.model, "Opus 5.5")
+    }
 }

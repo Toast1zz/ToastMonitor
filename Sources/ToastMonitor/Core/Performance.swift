@@ -27,13 +27,34 @@ struct PerfSample: Equatable {
     }
 }
 
-/// One measured call, ready for charting. Either figure may be missing.
-struct PerfPoint: Equatable {
+/// How output speed (tokens/second) is calculated.
+enum SpeedMode: String, CaseIterable, Identifiable, Sendable {
+    /// Output tokens divided by streaming time (`last_ms - first_ms`).
+    case streaming = "Streaming"
+    /// Output tokens divided by total call time (`last_ms - request_ms`),
+    /// including pre-first-token wait and hidden thinking.
+    case endToEnd = "End-to-End"
+    var id: String { rawValue }
+}
+
+/// One measured call, ready for charting. Any figure may be missing.
+struct PerfPoint: Equatable, Sendable {
     let day: Int64
     let tool: String
     let model: String
     let ttftMs: Double?
     let tokensPerSecond: Double?
+    let endToEndTokensPerSecond: Double?
+
+    init(day: Int64, tool: String, model: String, ttftMs: Double?,
+         tokensPerSecond: Double?, endToEndTokensPerSecond: Double? = nil) {
+        self.day = day
+        self.tool = tool
+        self.model = model
+        self.ttftMs = ttftMs
+        self.tokensPerSecond = tokensPerSecond
+        self.endToEndTokensPerSecond = endToEndTokensPerSecond
+    }
 }
 
 enum PerfStats {
