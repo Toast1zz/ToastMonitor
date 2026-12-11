@@ -253,9 +253,7 @@ else
             RUNNING_PIDS+=("$pid")
         fi
     done < <(ps -axo pid=,comm=)
-    WAS_RUNNING=0
     if [[ "${#RUNNING_PIDS[@]}" -gt 0 ]]; then
-        WAS_RUNNING=1
         echo "ToastMonitor is running; quitting before install"
         kill "${RUNNING_PIDS[@]}" || true
         # SIGTERM returns before the target bundle's process is actually gone.
@@ -288,10 +286,10 @@ else
     rm -rf "$INSTALL_APP"
     ditto "$APP" "$INSTALL_APP"
     echo "installed: $INSTALL_APP"
-    if [[ "$WAS_RUNNING" == "1" ]]; then
-        echo "relaunching ToastMonitor"
-        open "$INSTALL_APP"
-    fi
+    # Always open the new build: a local install is for trying it, and an app
+    # that happened to be closed at install time used to stay closed.
+    echo "opening ToastMonitor"
+    open "$INSTALL_APP"
 fi
 
 echo "== done: $APP =="

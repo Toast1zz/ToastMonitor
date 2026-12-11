@@ -275,4 +275,13 @@ final class PricingTests: XCTestCase {
         XCTAssertEqual(try cost("deepseek-r1", cacheRead: 1_000_000), 0.055, accuracy: 0.0001)
         XCTAssertEqual(try cost("deepseek-r1", cacheWrite: 1_000_000), 0.55, accuracy: 0.0001)
     }
+
+    func testGemini4ModelsUseTheirOwnPrices() {
+        // Variants keep their base model's price instead of generic Gemini.
+        XCTAssertEqual(Pricing.price(for: "gemini-4-hydrogen-tiered-high")?.input, 1.5)
+        XCTAssertEqual(Pricing.price(for: "gemini-4-neon")?.output, 15)
+        XCTAssertEqual(Pricing.price(for: "gemini-4-argon-trial")?.cacheRead, 0.20)
+        XCTAssertEqual(Pricing.price(for: "gemini-4-carbon")?.input, 4)
+        XCTAssertTrue(Pricing.correctedModels.contains("%gemini-4-%"))
+    }
 }

@@ -25,6 +25,11 @@ enum QuotaCycleEstimator {
         let rawModel: String
         let tokens: Int64
         let apiCost: Double
+        /// Token kinds, for pricing a shared mix. Zero when unknown.
+        var input: Int64 = 0
+        var output: Int64 = 0
+        var cacheRead: Int64 = 0
+        var cacheWrite: Int64 = 0
     }
 
     struct IntervalLocal: Equatable, Sendable {
@@ -38,6 +43,8 @@ enum QuotaCycleEstimator {
         let provider: String
         let tokens: Int64
         let apiCost: Double
+        /// The raw model with the most tokens under this name; prices it.
+        var priceModel: String = ""
     }
 
     struct ModelCapacity: Equatable, Identifiable, Sendable {
@@ -95,7 +102,8 @@ enum QuotaCycleEstimator {
         rawModels: [RawModelUsage],
         recentModels: [RawModelUsage] = [],
         samples: [Sample],
-        intervalLocals: [IntervalLocal]
+        intervalLocals: [IntervalLocal],
+        inputIncludesCache: Bool = false
     ) -> CycleSummary {
         let clampedUsed = min(max(usedPercent, 0), 100)
         let windowStart = resetAt - windowSeconds
@@ -127,9 +135,26 @@ enum QuotaCycleEstimator {
         //    for the models) let a cache-heavy week put the headline above
         //    every model.
         let remainingFraction = max(0, 100 - clampedUsed) / 100.0
+        //    Each model's rate prices the pool's own token mix (how much is
+        //    cache, input, output) at that model's list price, so rows differ
+        //    only by price. A model's own history would mix in habits: one
+        //    used with more cache reads looked cheaper than it is.
+        let mixSource = recentModels.isEmpty ? rawModels : recentModels
+        let mix = mixSource.reduce(into: (input: Int64(0), output: Int64(0), cacheRead: Int64(0), cacheWrite: Int64(0))) {
+            $0.input += max(0, $1.input); $0.output += max(0, $1.output)
+            $0.cacheRead += max(0, $1.cacheRead); $0.cacheWrite += max(0, $1.cacheWrite)
+        }
+        let mixTokens = mix.input + mix.output + (inputIncludesCache ? 0 : mix.cacheRead)
         var modelRates: [(model: ModelEntry, tokensPerDollar: Double)] = []
         for model in capacitySourceModels where model.apiCost > 0 && model.tokens > 0 {
-            let tpd = Double(model.tokens) / model.apiCost
+            var tpd = Double(model.tokens) / model.apiCost
+            if mixTokens > 0,
+               let mixCost = Pricing.estimate(model: model.priceModel, input: mix.input, output: mix.output,
+                                              cacheRead: mix.cacheRead, cacheWrite: mix.cacheWrite,
+                                              inputIncludesCache: inputIncludesCache, longPrompt: false),
+               mixCost > 0 {
+                tpd = Double(mixTokens) / mixCost
+            }
             if tpd.isFinite, tpd > 0 { modelRates.append((model, tpd)) }
         }
         let poolTokensPerDollar: Double? = {
@@ -223,8 +248,12 @@ enum QuotaCycleEstimator {
         var tokensByDisplay: [String: Int64] = [:]
         var costByDisplay: [String: Double] = [:]
         var providerByDisplay: [String: String] = [:]
+        var priceModelByDisplay: [String: (model: String, tokens: Int64)] = [:]
         for row in rawModels where row.tokens > 0 || row.apiCost > 0 {
             let display = ModelName.display(row.rawModel)
+            if (priceModelByDisplay[display]?.tokens ?? -1) < row.tokens {
+                priceModelByDisplay[display] = (row.rawModel, row.tokens)
+            }
             tokensByDisplay[display, default: 0] += max(0, row.tokens)
             costByDisplay[display, default: 0] += max(0, row.apiCost)
             let provider = ModelProvider.name(for: row.rawModel)
@@ -237,7 +266,8 @@ enum QuotaCycleEstimator {
                 displayName: display,
                 provider: providerByDisplay[display] ?? ModelProvider.other,
                 tokens: tokensByDisplay[display] ?? 0,
-                apiCost: costByDisplay[display] ?? 0
+                apiCost: costByDisplay[display] ?? 0,
+                priceModel: priceModelByDisplay[display]?.model ?? display
             )
         }.sorted { lhs, rhs in
             if lhs.tokens != rhs.tokens { return lhs.tokens > rhs.tokens }

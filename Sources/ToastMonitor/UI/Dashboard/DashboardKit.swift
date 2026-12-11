@@ -552,3 +552,64 @@ private struct OverlayScrollerStyle: NSViewRepresentable {
         }
     }
 }
+
+/// Which days of a daily bar chart get a date label. Labels land on days
+/// that mean something (each day, each Monday, each month's first, each
+/// quarter's first) instead of every n-th day from wherever the window
+/// starts, so a 90-day chart reads "Oct, Nov, Dec" rather than odd dates.
+enum DashDayAxis {
+    enum Unit: Equatable { case day, week, month, quarter }
+
+    static func unit(days: Int) -> Unit {
+        if days <= 10 { return .day }
+        if days <= 45 { return .week }
+        if days <= 400 { return .month }
+        return .quarter
+    }
+
+    static func unit(in domain: ClosedRange<Date>, calendar: Calendar = .current) -> Unit {
+        unit(days: calendar.dateComponents([.day], from: domain.lowerBound, to: domain.upperBound).day ?? 0)
+    }
+
+    /// Midday of every labeled day in the window: bars are centered there.
+    static func ticks(in domain: ClosedRange<Date>, calendar: Calendar = .current) -> [Date] {
+        let days = calendar.dateComponents([.day], from: domain.lowerBound, to: domain.upperBound).day ?? 0
+        let unit = unit(days: days)
+        return (0..<max(days, 0)).compactMap { offset -> Date? in
+            guard let day = calendar.date(byAdding: .day, value: offset, to: domain.lowerBound) else { return nil }
+            let c = calendar.dateComponents([.weekday, .day, .month], from: day)
+            let labeled: Bool = switch unit {
+            case .day: true
+            case .week: c.weekday == calendar.firstWeekday
+            case .month: c.day == 1
+            case .quarter: c.day == 1 && [1, 4, 7, 10].contains(c.month ?? 0)
+            }
+            return labeled ? calendar.date(byAdding: .hour, value: 12, to: day) : nil
+        }
+    }
+
+    static func label(_ date: Date, unit: Unit) -> String {
+        let english = Locale(identifier: "en_US")
+        switch unit {
+        case .day, .week: return date.formatted(.dateTime.month(.abbreviated).day().locale(english))
+        case .month: return date.formatted(.dateTime.month(.abbreviated).locale(english))
+        case .quarter: return date.formatted(.dateTime.month(.abbreviated).year().locale(english))
+        }
+    }
+}
+
+/// A day's date under its bar, in English like the rest of the interface.
+/// Pair it with an `AxisTick`: with a tick in the mark Swift Charts centers
+/// the label under it; without one it put the label's leading edge there,
+/// and every date sat half a label to the right of its bar.
+struct DashDayAxisLabel: View {
+    let date: Date
+    let unit: DashDayAxis.Unit
+
+    var body: some View {
+        Text(DashDayAxis.label(date, unit: unit))
+            .font(TMType.regular(TMType.caption))
+            .foregroundStyle(TMDesign.quiet)
+            .fixedSize()
+    }
+}

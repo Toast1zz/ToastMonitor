@@ -231,7 +231,21 @@ final class UsageQueryService: @unchecked Sendable {
         }
     }
 
-    func loadDailyAggsByModel(days: Int, completion: @escaping @MainActor @Sendable ([(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64)]) -> Void) {
+    /// Days from the first recorded turn through today, at least one.
+    func loadAllTimeDays(completion: @escaping @MainActor @Sendable (Int) -> Void) {
+        queue.async {
+            let calendar = Calendar.current
+            let today = calendar.startOfDay(for: self.currentDate())
+            let days = self.database.firstTurnTs().map { ts -> Int in
+                let first = calendar.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(ts)))
+                return (calendar.dateComponents([.day], from: first, to: today).day ?? 0) + 1
+            } ?? 1
+            let clamped = max(days, 1)
+            DispatchQueue.main.async { completion(clamped) }
+        }
+    }
+
+    func loadDailyAggsByModel(days: Int, completion: @escaping @MainActor @Sendable ([(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64, cacheWrite: Int64)]) -> Void) {
         queue.async {
             let aggs = self.database.dailyAggregatesByModel(days: days)
             DispatchQueue.main.async { completion(aggs) }

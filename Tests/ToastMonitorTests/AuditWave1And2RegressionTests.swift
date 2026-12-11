@@ -197,14 +197,14 @@ final class AuditWave1And2RegressionTests: XCTestCase {
         let now = Date()
         let c = Calendar.current.dateComponents([.year, .month, .day], from: now)
         let todayKey = Int64((c.year ?? 2026) * 10_000 + (c.month ?? 1) * 100 + (c.day ?? 1))
-        let aggs: [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64)] = [
-            (todayKey, "openrouter/other", 100, 50, 0, 1.0, 1, 150),
-            (todayKey, "claude-sonnet-4-5", 200, 100, 0, 2.0, 1, 300),
-            (todayKey, "gpt-5.4", 150, 50, 0, 1.0, 1, 200),
-            (todayKey, "gpt-5.5", 140, 50, 0, 1.0, 1, 190),
-            (todayKey, "gpt-5.6", 130, 50, 0, 1.0, 1, 180),
-            (todayKey, "gemini-3-flash", 120, 50, 0, 1.0, 1, 170),
-            (todayKey, "grok-3", 110, 50, 0, 1.0, 1, 160),
+        let aggs: [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64, cacheWrite: Int64)] = [
+            (todayKey, "openrouter/other", 100, 50, 0, 1.0, 1, 150, 0),
+            (todayKey, "claude-sonnet-4-5", 200, 100, 0, 2.0, 1, 300, 0),
+            (todayKey, "gpt-5.4", 150, 50, 0, 1.0, 1, 200, 0),
+            (todayKey, "gpt-5.5", 140, 50, 0, 1.0, 1, 190, 0),
+            (todayKey, "gpt-5.6", 130, 50, 0, 1.0, 1, 180, 0),
+            (todayKey, "gemini-3-flash", 120, 50, 0, 1.0, 1, 170, 0),
+            (todayKey, "grok-3", 110, 50, 0, 1.0, 1, 160, 0),
         ]
         let data = UsageAnalysisView.build(
             aggs: [], modelAggs: aggs, grouping: .byModel, range: .d7,

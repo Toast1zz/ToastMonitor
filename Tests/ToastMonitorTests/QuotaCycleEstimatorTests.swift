@@ -194,4 +194,26 @@ final class QuotaCycleEstimatorTests: XCTestCase {
         let neon = caps.first { $0.displayName.contains("Neon") }!
         XCTAssertEqual(remaining, neon.remainingTokens)
     }
+
+    /// Rows compare list prices on one shared mix. Hydrogen costs half of
+    /// Neon, so it must show twice the tokens even when it was used with
+    /// fewer cache reads (which made its own history look pricier).
+    func testPerModelRatesPriceTheSharedMix() {
+        let neon = QuotaCycleEstimator.RawModelUsage(
+            rawModel: "gemini-4-neon", tokens: 100_000_000, apiCost: 20,
+            input: 8_000_000, output: 1_000_000, cacheRead: 91_000_000)
+        let hydrogen = QuotaCycleEstimator.RawModelUsage(
+            rawModel: "gemini-4-hydrogen", tokens: 100_000_000, apiCost: 12,
+            input: 20_000_000, output: 2_000_000, cacheRead: 78_000_000)
+        let summary = QuotaCycleEstimator.estimate(
+            source: "antigravity", windowKey: "Gemini Weekly", usedPercent: 30,
+            resetAt: 1_800_604_800, windowSeconds: 604_800,
+            rawModels: [neon], recentModels: [neon, hydrogen],
+            samples: [], intervalLocals: []
+        )
+        let byName = Dictionary(uniqueKeysWithValues: summary.modelCapacities.map { ($0.displayName, $0) })
+        let n = try! XCTUnwrap(byName["Gemini 4 Neon"]?.remainingTokens)
+        let h = try! XCTUnwrap(byName["Gemini 4 Hydrogen"]?.remainingTokens)
+        XCTAssertEqual(Double(h) / Double(n), 2, accuracy: 0.001)
+    }
 }

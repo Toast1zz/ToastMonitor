@@ -185,7 +185,7 @@ struct PerformanceView: View {
                 ProgressView().controlSize(.small)
                     .accessibilityLabel("Updating performance")
             }
-            DashSegmented(selection: $range, options: Range.allCases,
+            DashSegmented(selection: $range, options: Range.allCases.filter { $0.days != nil },
                           title: { $0.rawValue }, accessibilityName: "Range")
             Button(action: exportCSV) {
                 Image(systemName: "square.and.arrow.up")
@@ -228,7 +228,7 @@ struct PerformanceView: View {
         needsReload = false
         if showSpinner { isLoading = true }
         let range = self.range
-        UsageQueryService.shared.loadPerfPoints(days: range.days) { points in
+        UsageQueryService.shared.loadPerfPoints(days: range.days ?? 90) { points in
             guard loadID == requestID else { return }
             DispatchQueue.global(qos: .userInitiated).async {
                 let built = Self.build(points, range: range)
@@ -337,7 +337,7 @@ struct PerformanceView: View {
 
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: now)
-        let first = calendar.date(byAdding: .day, value: -(range.days - 1), to: today) ?? today
+        let first = calendar.date(byAdding: .day, value: -((range.days ?? 90) - 1), to: today) ?? today
         let end = calendar.date(byAdding: .day, value: 1, to: today) ?? today
 
         return PerfData(
@@ -386,13 +386,11 @@ struct PerformanceView: View {
         metric == .speed ? Self.speedText(v) : Self.ttftText(v)
     }
 
-    private static let axisDate = Date.FormatStyle()
-        .month(.abbreviated).day().locale(Locale(identifier: "en_US"))
 
     // MARK: - Chart
 
     private func chart(_ data: PerfData, state: ChartRenderState) -> some View {
-        let step = data.range.days <= 7 ? 1 : (data.range.days <= 30 ? 5 : 14)
+        let axisUnit = DashDayAxis.unit(in: data.xDomain)
         let metricName = metric.rawValue
         let highlight = activeHighlightModel
         return Group {
@@ -435,10 +433,12 @@ struct PerformanceView: View {
                 .chartXScale(domain: data.xDomain)
                 .chartXAxis {
                     // Points sit at midday, so ticks do too.
-                    AxisMarks(values: Self.tickDates(in: data.xDomain, every: step)) { _ in
-                        AxisValueLabel(format: Self.axisDate, centered: false, anchor: .top)
-                            .font(TMType.regular(TMType.caption))
-                            .foregroundStyle(TMDesign.quiet)
+                    AxisMarks(values: DashDayAxis.ticks(in: data.xDomain)) { value in
+                        AxisTick(centered: false, length: 4, stroke: StrokeStyle(lineWidth: 1))
+                            .foregroundStyle(TMDesign.quiet.opacity(0.6))
+                        AxisValueLabel(centered: false, anchor: .top) {
+                            if let date = value.as(Date.self) { DashDayAxisLabel(date: date, unit: axisUnit) }
+                        }
                     }
                 }
                 .chartYAxis {
@@ -502,14 +502,6 @@ struct PerformanceView: View {
         }
     }
 
-    static func tickDates(in domain: ClosedRange<Date>, every step: Int) -> [Date] {
-        let calendar = Calendar.current
-        let days = calendar.dateComponents([.day], from: domain.lowerBound, to: domain.upperBound).day ?? 0
-        return stride(from: 0, to: days, by: step).compactMap { offset in
-            calendar.date(byAdding: .day, value: offset, to: domain.lowerBound)
-                .flatMap { calendar.date(byAdding: .hour, value: 12, to: $0) }
-        }
-    }
 
     static func dayKey(for date: Date) -> Int64 {
         let c = Calendar.current.dateComponents([.year, .month, .day], from: date)

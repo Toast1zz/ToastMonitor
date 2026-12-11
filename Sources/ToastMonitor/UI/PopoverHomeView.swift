@@ -2046,42 +2046,45 @@ private struct QuotaWindowLine: View {
                          tint: effectiveTint,
                          elapsed: window.barElapsed(showsRemaining: showsRemaining))
             }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 3)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.primary.opacity(onToggle != nil && (hovering || isExpanded) ? 0.045 : 0))
-            )
-            .padding(.horizontal, -4)
-            .padding(.vertical, -3)
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
             .onTapGesture { onToggle?() }
 
             if isExpanded, let cycle = window.cycle {
                 QuotaCycleDrawer(cycle: cycle, showsRemaining: showsRemaining)
+                    .padding(.top, 2)
                     .transition(.opacity)
             }
         }
+        // One surface for the row and what it opens, so the drawer reads as
+        // part of this window. The inset is taken back outside, so the
+        // highlight never moves the layout.
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(onToggle != nil && (hovering || isExpanded) ? 0.045 : 0))
+        )
+        .padding(.horizontal, -6)
+        .padding(.vertical, -4)
     }
 }
 
-/// Inline per-model capacity estimate table shown below a clicked quota window
-/// bar: answers "how much can I run in total, and how much is left" for each
-/// model in this pool, without historical usage clutter.
+/// Shown below a clicked quota bar: how many tokens the rest of the quota
+/// buys on each model in this pool. No per-model total: it would add the
+/// same tokens already used (by every model) to each row.
 private struct QuotaCycleDrawer: View {
     let cycle: QuotaCycleEstimator.CycleSummary
     let showsRemaining: Bool
 
-    private var rows: [(name: String, color: Color, remaining: Int64, total: Int64)] {
+    private var rows: [(name: String, color: Color, remaining: Int64)] {
         let caps = cycle.modelCapacities
         let providers = Dictionary(uniqueKeysWithValues: caps.map { ($0.displayName, $0.provider) })
         let colors = TMDesign.modelColors(for: caps.map(\.displayName), providersByDisplayName: providers)
         return caps.map { cap in
             (name: cap.displayName,
              color: colors[cap.displayName] ?? TMDesign.accent,
-             remaining: cap.remainingTokens,
-             total: cap.totalTokens)
+             remaining: cap.remainingTokens)
         }
     }
 
@@ -2092,49 +2095,57 @@ private struct QuotaCycleDrawer: View {
                     .font(TMType.regular(TMType.micro))
                     .foregroundStyle(TMDesign.quiet)
             } else {
-                HStack(spacing: 6) {
-                    Spacer(minLength: 6)
-                    Text("Left")
-                        .font(TMType.regular(TMType.micro))
-                        .foregroundStyle(TMDesign.quiet)
-                        .frame(width: 56, alignment: .trailing)
-                    Text("Total")
-                        .font(TMType.regular(TMType.micro))
-                        .foregroundStyle(TMDesign.quiet)
-                        .frame(width: 56, alignment: .trailing)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
+                // One row per model: a bar sized to what the rest of the
+                // quota buys on that model, against the model that gets the
+                // most, so the comparison reads without scanning numbers.
+                let most = max(rows.map(\.remaining).max() ?? 1, 1)
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 7) {
                     ForEach(rows, id: \.name) { row in
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(row.color)
-                                .frame(width: 6, height: 6)
-                            Text(row.name)
-                                .font(TMType.regular(TMType.micro))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Spacer(minLength: 6)
-                            Text(Format.compact(row.remaining))
+                        GridRow(alignment: .center) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(row.color)
+                                    .frame(width: 6, height: 6)
+                                Text(row.name)
+                                    .font(TMType.regular(TMType.micro))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
+                            .fixedSize()
+                            DrawerShareBar(fraction: Double(row.remaining) / Double(most), tint: row.color)
+                            (Text(Format.compact(row.remaining))
                                 .font(TMType.number(TMType.micro, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .frame(width: 56, alignment: .trailing)
-                            Text(Format.compact(row.total))
-                                .font(TMType.number(TMType.micro))
-                                .foregroundStyle(TMDesign.quiet)
-                                .frame(width: 56, alignment: .trailing)
+                                .foregroundColor(.primary)
+                             + Text(" left")
+                                .font(TMType.regular(TMType.micro))
+                                .foregroundColor(TMDesign.quiet))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .gridColumnAlignment(.trailing)
                         }
                     }
                 }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Color.primary.opacity(0.04))
-        )
+    }
+}
+
+/// A thin share bar for the drawer's per-model rows.
+private struct DrawerShareBar: View {
+    let fraction: Double
+    let tint: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.06))
+                Capsule()
+                    .fill(tint)
+                    .frame(width: max(geo.size.width * min(max(fraction, 0), 1), 4))
+            }
+        }
+        .frame(height: 4)
+        .accessibilityHidden(true)
     }
 }
 

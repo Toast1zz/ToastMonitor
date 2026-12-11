@@ -20,15 +20,16 @@ enum Pricing {
     /// Labels the table that priced a row. Bumping it does not touch stored
     /// costs: a price change applies to new usage, and history keeps what it
     /// was priced at. Only `correctedModels` below are ever repriced.
-    static let version = "2026-11-25"
+    static let version = "2026-12-11"
     /// A row priced before this revision by a model in `correctedModels` was
     /// priced from a wrong table entry, so its stored cost is an error rather
     /// than history. Add to this only when the table itself was wrong.
-    static let correctionRevision = "2026-11-10"
+    /// 2026-12-11: Gemini 4 had no entry and was priced as generic Gemini.
+    static let correctionRevision = "2026-12-11"
     static let correctedModels = ["%sonnet-5-5%", "%sonnet-5.5%", "%haiku-5-5%", "%haiku-5.5%",
                                     "%gpt-5.6%", "%gpt-5.5%", "%gpt-5.4-mini%", "%gpt-5.4-nano%",
                                     "%gpt-5.4-pro%", "%gpt-5.2%", "%gpt-5-pro%", "%gpt-5.3-codex%",
-                                    "%gpt-4.1-mini%"]
+                                    "%gpt-4.1-mini%", "%gemini-4-%"]
     /// Claude Haiku 5.5 only: a prompt counts input, cache reads and writes.
     static let longPromptThreshold: Int64 = 100_000
     /// OpenAI's long context starts above this many input tokens.
@@ -132,6 +133,13 @@ enum Pricing {
         ("deepseek-reasoner", ModelPrice(input: 0.56, output: 1.68, cacheRead: 0.056, cacheWrite: 0.56)),
         ("deepseek", ModelPrice(input: 0.28, output: 0.42, cacheRead: 0.028, cacheWrite: 0.28)),
         // Others
+        // Gemini 4: AI Studio standard paid tier. Caching is implicit, with no
+        // separate write charge, so cache writes cost plain input.
+        // Argon routes to Carbon at Carbon rates after 2026-12-15.
+        ("gemini-4-carbon", ModelPrice(input: 4, output: 20, cacheRead: 0.20, cacheWrite: 4)),
+        ("gemini-4-argon", ModelPrice(input: 4, output: 20, cacheRead: 0.20, cacheWrite: 4)),
+        ("gemini-4-neon", ModelPrice(input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3)),
+        ("gemini-4-hydrogen", ModelPrice(input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 1.5)),
         ("gemini-3.5-flash", ModelPrice(input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0.45)),
         ("gemini-3-flash", ModelPrice(input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0.45)),
         ("gemini-2.5-flash-lite", ModelPrice(input: 0.1, output: 0.4, cacheRead: 0.025, cacheWrite: 0.15)),

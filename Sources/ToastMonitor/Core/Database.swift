@@ -2050,6 +2050,8 @@ final class Database: @unchecked Sendable {
         let cacheRead: Int64
         let cost: Double
         let count: Int64
+        /// All cache writes; `cache_write` already includes the one-hour ones.
+        var cacheWrite: Int64 = 0
     }
 
     struct ModelAgg: Identifiable, Sendable {
@@ -2188,7 +2190,8 @@ final class Database: @unchecked Sendable {
         var stmt: OpaquePointer?
         let sql = """
         SELECT CAST(strftime('%Y%m%d', bucket, 'unixepoch', 'localtime') AS INTEGER) AS day, tool,
-               SUM(input_tokens), SUM(output_tokens), SUM(cache_read), \(costSum), SUM(n)
+               SUM(input_tokens), SUM(output_tokens), SUM(cache_read), \(costSum), SUM(n),
+               SUM(cache_write)
         FROM (\(usageSource)) GROUP BY day, tool;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return out }
@@ -2201,7 +2204,8 @@ final class Database: @unchecked Sendable {
                 output: sqlite3_column_int64(stmt, 3),
                 cacheRead: sqlite3_column_int64(stmt, 4),
                 cost: sqlite3_column_double(stmt, 5),
-                count: sqlite3_column_int64(stmt, 6)))
+                count: sqlite3_column_int64(stmt, 6),
+                cacheWrite: sqlite3_column_int64(stmt, 7)))
         }
         sqlite3_finalize(stmt)
         return out
@@ -2787,7 +2791,9 @@ final class Database: @unchecked Sendable {
         guard let db else { return [] }
         var stmt: OpaquePointer?
         let sql = """
-        SELECT COALESCE(model, ''), SUM(\(ToolKind.totalTokensSQL)), SUM(cost)
+        SELECT COALESCE(model, ''), SUM(\(ToolKind.totalTokensSQL)), SUM(cost),
+               SUM(input_tokens), SUM(output_tokens), SUM(cache_read),
+               SUM(cache_write)
         FROM turns
         WHERE tool = ? AND ts >= ? AND ts < ?
         GROUP BY model;
@@ -2805,7 +2811,11 @@ final class Database: @unchecked Sendable {
             let tokens = sqlite3_column_int64(stmt, 1)
             let cost = sqlite3_column_double(stmt, 2)
             if tokens > 0 || cost > 0 {
-                out.append(.init(rawModel: rawModel, tokens: tokens, apiCost: cost))
+                out.append(.init(rawModel: rawModel, tokens: tokens, apiCost: cost,
+                                 input: sqlite3_column_int64(stmt, 3),
+                                 output: sqlite3_column_int64(stmt, 4),
+                                 cacheRead: sqlite3_column_int64(stmt, 5),
+                                 cacheWrite: sqlite3_column_int64(stmt, 6)))
             }
         }
         return out
@@ -2877,7 +2887,8 @@ final class Database: @unchecked Sendable {
             rawModels: rawModels,
             recentModels: recentModels,
             samples: samples,
-            intervalLocals: locals
+            intervalLocals: locals,
+            inputIncludesCache: ToolKind(rawValue: tool)?.cacheIncludedInInput ?? false
         )
     }
 
@@ -3181,7 +3192,7 @@ final class Database: @unchecked Sendable {
     }
 
     /// Daily aggregates grouped by (day, model) for the model grouping view.
-    func dailyAggregatesByModel(days: Int) -> [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64)] {
+    func dailyAggregatesByModel(days: Int) -> [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64, cacheWrite: Int64)] {
         lock.lock(); defer { lock.unlock() }
         guard let db else { return [] }
         let since = startOfDay(daysAgo: max(days - 1, 0))
@@ -3189,12 +3200,13 @@ final class Database: @unchecked Sendable {
         let sql = """
         SELECT CAST(strftime('%Y%m%d', bucket, 'unixepoch', 'localtime') AS INTEGER) AS day,
                COALESCE(NULLIF(model, ''), '(unknown)') AS model,
-               SUM(input_tokens), SUM(output_tokens), SUM(cache_read), \(costSum), SUM(n), SUM(\(ToolKind.totalTokensSQL)) AS total_tokens
+               SUM(input_tokens), SUM(output_tokens), SUM(cache_read), \(costSum), SUM(n), SUM(\(ToolKind.totalTokensSQL)) AS total_tokens,
+               SUM(cache_write)
         FROM (\(usageSource)) GROUP BY day, model ORDER BY day;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         bindUsageRange(stmt, from: since, to: .max)
-        var out: [(Int64, String, Int64, Int64, Int64, Double, Int64, Int64)] = []
+        var out: [(Int64, String, Int64, Int64, Int64, Double, Int64, Int64, Int64)] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             out.append((sqlite3_column_int64(stmt, 0),
                         SQLiteText.column(stmt, 1) ?? "(unknown)",
@@ -3203,7 +3215,8 @@ final class Database: @unchecked Sendable {
                         sqlite3_column_int64(stmt, 4),
                         sqlite3_column_double(stmt, 5),
                         sqlite3_column_int64(stmt, 6),
-                        sqlite3_column_int64(stmt, 7)))
+                        sqlite3_column_int64(stmt, 7),
+                        sqlite3_column_int64(stmt, 8)))
         }
         sqlite3_finalize(stmt)
         return out
@@ -3830,6 +3843,17 @@ final class Database: @unchecked Sendable {
     /// turns uses MAX(id) (O(1)) rather than COUNT(*): inserts grow it but
     /// deletes do not, so clearAllData/resetLocalUsage/restore must bump
     /// `data_version` explicitly.
+    /// When the first turn was recorded, or nil with no turns.
+    func firstTurnTs() -> Int64? {
+        lock.lock(); defer { lock.unlock() }
+        guard let db else { return nil }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT MIN(ts) FROM turns;", -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW, sqlite3_column_type(stmt, 0) != SQLITE_NULL else { return nil }
+        return sqlite3_column_int64(stmt, 0)
+    }
+
     func hasTurnsAfter(_ ts: Int64) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let db else { return false }

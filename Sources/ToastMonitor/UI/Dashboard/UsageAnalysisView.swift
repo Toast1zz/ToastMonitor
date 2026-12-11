@@ -13,12 +13,15 @@ struct UsageAnalysisView: View {
         case d7 = "7 Days"
         case d30 = "30 Days"
         case d90 = "90 Days"
+        case all = "All Time"
         var id: String { rawValue }
-        var days: Int {
+        /// Nil for All Time, whose length is however long the history is.
+        var days: Int? {
             switch self {
             case .d7: 7
             case .d30: 30
             case .d90: 90
+            case .all: nil
             }
         }
     }
@@ -36,7 +39,7 @@ struct UsageAnalysisView: View {
     }
 
     enum SortColumn {
-        case tokens, calls, cost
+        case tokens, calls, cost, cache
     }
 
     struct TableSort: Equatable {
@@ -73,6 +76,7 @@ struct UsageAnalysisView: View {
         let cost: Double
         let count: Int64
         let totalTokens: Int64?
+        let cacheWrite: Int64
     }
 
     /// One bar segment: a day's value for one tool/model.
@@ -92,6 +96,8 @@ struct UsageAnalysisView: View {
         let cost: Double
         let ratio: Double
         let color: Color
+        /// Share of prompt tokens read from cache, 0…1; nil with no prompt.
+        let cacheRate: Double?
     }
 
     /// Every derived chart/table input, built in one pass over the raw rows
@@ -99,6 +105,8 @@ struct UsageAnalysisView: View {
     struct AnalysisData {
         let grouping: Grouping
         let range: Range
+        /// Days in the window, today included.
+        let days: Int
         let tokenPoints: [ChartPoint]
         let costPoints: [ChartPoint]
         let tokenByDay: [Int64: [ChartPoint]]
@@ -251,12 +259,26 @@ struct UsageAnalysisView: View {
         let grouping = self.grouping
         let range = self.range
         let existingColors = self.modelColors
+        if let days = range.days {
+            loadWindow(days: days, grouping: grouping, range: range, existingColors: existingColors,
+                       showSpinner: showSpinner, requestID: requestID)
+        } else {
+            UsageQueryService.shared.loadAllTimeDays { days in
+                guard loadID == requestID else { return }
+                loadWindow(days: days, grouping: grouping, range: range, existingColors: existingColors,
+                           showSpinner: showSpinner, requestID: requestID)
+            }
+        }
+    }
+
+    private func loadWindow(days: Int, grouping: Grouping, range: Range, existingColors: [String: Color],
+                            showSpinner: Bool, requestID: UUID) {
         if grouping == .byTool {
-            UsageQueryService.shared.loadDailyAggs(days: range.days) { aggs in
+            UsageQueryService.shared.loadDailyAggs(days: days) { aggs in
                 guard loadID == requestID else { return }
                 DispatchQueue.global(qos: .userInitiated).async {
                     let built = Self.build(aggs: aggs, modelAggs: [],
-                                           grouping: grouping, range: range,
+                                           grouping: grouping, range: range, days: days,
                                            modelColors: existingColors)
                     DispatchQueue.main.async {
                         guard loadID == requestID else { return }
@@ -270,12 +292,12 @@ struct UsageAnalysisView: View {
                 }
             }
         } else {
-            UsageQueryService.shared.loadDailyAggsByModel(days: range.days) { aggs in
+            UsageQueryService.shared.loadDailyAggsByModel(days: days) { aggs in
                 guard loadID == requestID else { return }
                 DispatchQueue.global(qos: .userInitiated).async {
                     let colors = Self.assignModelColors(aggs)
                     let built = Self.build(aggs: [], modelAggs: aggs,
-                                           grouping: grouping, range: range,
+                                           grouping: grouping, range: range, days: days,
                                            modelColors: colors)
                     DispatchQueue.main.async {
                         guard loadID == requestID else { return }
@@ -294,7 +316,7 @@ struct UsageAnalysisView: View {
 
     /// Rank models by total tokens (descending) and hand each the next
     /// palette color — the top model gets the first color, no collisions.
-    nonisolated private static func assignModelColors(_ aggs: [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64)]) -> [String: Color] {
+    nonisolated private static func assignModelColors(_ aggs: [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64, cacheWrite: Int64)]) -> [String: Color] {
         var totals: [String: Int64] = [:]
         var providersByDisplay: [String: String] = [:]
         for row in aggs {
@@ -309,21 +331,6 @@ struct UsageAnalysisView: View {
         return TMDesign.modelColors(for: ranked, providersByDisplayName: providersByDisplay)
     }
 
-    /// The interface is English; axis dates follow it, not the system locale.
-    private static let axisDate = Date.FormatStyle()
-        .month(.abbreviated).day().locale(Locale(identifier: "en_US"))
-
-    /// Midday of every `step`-th day of the window, counted from the first
-    /// day: a label centered under the very last bar has no room to its
-    /// right and the system truncates it to an ellipsis.
-    private static func tickDates(in domain: ClosedRange<Date>, every step: Int) -> [Date] {
-        let calendar = Calendar.current
-        let days = calendar.dateComponents([.day], from: domain.lowerBound, to: domain.upperBound).day ?? 0
-        return stride(from: 0, to: days, by: step).compactMap { offset in
-            calendar.date(byAdding: .hour, value: 12,
-                          to: calendar.date(byAdding: .day, value: offset, to: domain.lowerBound) ?? domain.lowerBound)
-        }
-    }
 
     nonisolated private static func date(fromDayKey key: Int64) -> Date? {
         var c = DateComponents()
@@ -335,7 +342,7 @@ struct UsageAnalysisView: View {
 
     /// The day at `index` slices from the start of the window, if in range.
     private static func dayKey(forIndex index: Int, in data: AnalysisData) -> Int64? {
-        guard index >= 0, index < data.range.days,
+        guard index >= 0, index < data.days,
               let date = Calendar.current.date(byAdding: .day, value: index, to: data.xDomain.lowerBound)
         else { return nil }
         return dayKey(for: date)
@@ -349,21 +356,29 @@ struct UsageAnalysisView: View {
     /// One pass: per-day × name token sums, per-name totals and per-day cost —
     /// every chart and table input.
     nonisolated static func build(aggs: [Database.DayAgg],
-                                  modelAggs: [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64)],
+                                  modelAggs: [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64, cacheWrite: Int64)],
                                   grouping: Grouping,
                                   range: Range,
+                                  days windowDays: Int? = nil,
                                   modelColors: [String: Color]) -> AnalysisData {
         let rows: [Row] = grouping == .byTool
-            ? aggs.map { Row(day: $0.day, key: $0.tool, input: $0.input, output: $0.output, cacheRead: $0.cacheRead, cost: $0.cost, count: $0.count, totalTokens: nil) }
-            : modelAggs.map { Row(day: $0.day, key: ModelName.display($0.model), input: $0.input, output: $0.output, cacheRead: $0.cacheRead, cost: $0.cost, count: $0.count, totalTokens: $0.totalTokens) }
+            ? aggs.map { Row(day: $0.day, key: $0.tool, input: $0.input, output: $0.output, cacheRead: $0.cacheRead, cost: $0.cost, count: $0.count, totalTokens: nil, cacheWrite: $0.cacheWrite) }
+            : modelAggs.map { Row(day: $0.day, key: ModelName.display($0.model), input: $0.input, output: $0.output, cacheRead: $0.cacheRead, cost: $0.cost, count: $0.count, totalTokens: $0.totalTokens, cacheWrite: $0.cacheWrite) }
 
         var dayTokens: [Int64: [String: Int64]] = [:]
         var dayCost: [Int64: [String: Double]] = [:]
         var tokensByName: [String: Int64] = [:]
         var callsByName: [String: Int64] = [:]
         var costByName: [String: Double] = [:]
+        var cacheReadByName: [String: Int64] = [:]
+        var inputByName: [String: Int64] = [:]
         for r in rows {
             let v = tokenValue(r, grouping: grouping)
+            // Every prompt token: input as the totals count it (everything
+            // but output, which covers tools that fold cache reads into
+            // input) plus cache writes, which were read fresh, not from cache.
+            inputByName[r.key, default: 0] += max(v - max(r.output, 0), 0) + max(r.cacheWrite, 0)
+            cacheReadByName[r.key, default: 0] += max(r.cacheRead, 0)
             let safeCost = r.cost.isFinite && r.cost > 0 ? r.cost : 0
             dayTokens[r.day, default: [:]][r.key, default: 0] += v
             tokensByName[r.key, default: 0] += v
@@ -436,18 +451,23 @@ struct UsageAnalysisView: View {
                                 calls: callsByName[name] ?? 0,
                                 cost: costByName[name] ?? 0,
                                 ratio: totalTokens > 0 ? Double(tokens) / Double(totalTokens) : 0,
-                                color: color(for: name, grouping: grouping, modelColors: modelColors))
+                                color: color(for: name, grouping: grouping, modelColors: modelColors),
+                                cacheRate: (inputByName[name] ?? 0) > 0
+                                    ? min(Double(cacheReadByName[name] ?? 0) / Double(inputByName[name]!), 1)
+                                    : nil)
         }
 
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
-        let first = calendar.date(byAdding: .day, value: -(range.days - 1), to: today) ?? today
+        let days = max(windowDays ?? range.days ?? 1, 1)
+        let first = calendar.date(byAdding: .day, value: -(days - 1), to: today) ?? today
         let end = calendar.date(byAdding: .day, value: 1, to: today) ?? today
         let hasOther = orderedNames.contains { !charted.contains($0) }
         let chartedAggregates = aggregates.filter { charted.contains($0.name) }
 
         return AnalysisData(grouping: grouping,
                             range: range,
+                            days: days,
                             tokenPoints: tokenPoints,
                             costPoints: costPoints,
                             tokenByDay: Dictionary(grouping: tokenPoints, by: \.dayKey),
@@ -500,7 +520,7 @@ struct UsageAnalysisView: View {
     private func chart(_ data: AnalysisData) -> some View {
         let points = metric == .tokens ? data.tokenPoints : data.costPoints
         let byDay = metric == .tokens ? data.tokenByDay : data.costByDay
-        let step = data.range.days <= 7 ? 1 : (data.range.days <= 30 ? 5 : 14)
+        let axisUnit = DashDayAxis.unit(days: data.days)
         let metricName = metric.rawValue
         let groupName = displayGrouping == .byTool ? "Tool" : "Model"
         var lastSegmentByDay: [Int64: String] = [:]
@@ -533,11 +553,13 @@ struct UsageAnalysisView: View {
                 .chartLegend(.hidden)
                 .chartXScale(domain: data.xDomain)
                 .chartXAxis {
-                    // One label per `step` days, centered under that day's bar.
-                    AxisMarks(values: Self.tickDates(in: data.xDomain, every: step)) { _ in
-                        AxisValueLabel(format: Self.axisDate, centered: false, anchor: .top)
-                            .font(TMType.regular(TMType.caption))
-                            .foregroundStyle(TMDesign.quiet)
+                    // Labels on meaningful days, centered under that day's bar.
+                    AxisMarks(values: DashDayAxis.ticks(in: data.xDomain)) { value in
+                        AxisTick(centered: false, length: 4, stroke: StrokeStyle(lineWidth: 1))
+                            .foregroundStyle(TMDesign.quiet.opacity(0.6))
+                        AxisValueLabel(centered: false, anchor: .top) {
+                            if let date = value.as(Date.self) { DashDayAxisLabel(date: date, unit: axisUnit) }
+                        }
                     }
                 }
                 .chartYAxis {
@@ -560,7 +582,7 @@ struct UsageAnalysisView: View {
                         let plot = geo[proxy.plotAreaFrame]
                         // Each day owns an equal slice of the plot area, so the
                         // pointer maps to a day without asking the axis.
-                        let dayWidth = plot.width / CGFloat(max(data.range.days, 1))
+                        let dayWidth = plot.width / CGFloat(max(data.days, 1))
                         ZStack(alignment: .topLeading) {
                             Color.clear
                                 .contentShape(Rectangle())
@@ -671,6 +693,7 @@ struct UsageAnalysisView: View {
             case .tokens: cmp = a.tokens < b.tokens
             case .calls: cmp = a.calls < b.calls
             case .cost: cmp = a.cost < b.cost
+            case .cache: cmp = (a.cacheRate ?? -1) < (b.cacheRate ?? -1)
             }
             return sort.ascending ? cmp : !cmp
         }
@@ -715,6 +738,8 @@ struct UsageAnalysisView: View {
                     .frame(width: 64, alignment: .trailing)
                 sortHeader("Cost", .cost)
                     .frame(width: 76, alignment: .trailing)
+                sortHeader("Cache", .cache)
+                    .frame(width: 56, alignment: .trailing)
                 Text("Share")
                     .frame(width: 150, alignment: .leading)
             }
@@ -743,6 +768,9 @@ struct UsageAnalysisView: View {
                     Text(r.cost > 0 ? Format.moneyShort(r.cost) : "—")
                         .foregroundStyle(TMDesign.quiet)
                         .frame(width: 76, alignment: .trailing)
+                    Text(r.cacheRate.map { "\(Int(($0 * 100).rounded()))%" } ?? "—")
+                        .foregroundStyle(TMDesign.quiet)
+                        .frame(width: 56, alignment: .trailing)
                     HStack(spacing: 8) {
                         DashUsageBar(fillPercent: r.ratio * 100, tint: r.color, height: 5)
                             .frame(width: 84)
@@ -801,7 +829,7 @@ struct AnalysisCSVRow: Equatable {
     /// One row per raw model id (never merged by display name), most-used
     /// first, so an export can be matched back to the logs and price table.
     static func perModelID(
-        _ aggs: [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64)]
+        _ aggs: [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64, cacheWrite: Int64)]
     ) -> [AnalysisCSVRow] {
         var tokens: [String: Int64] = [:], calls: [String: Int64] = [:], cost: [String: Double] = [:]
         for m in aggs {
