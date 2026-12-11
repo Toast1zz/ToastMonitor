@@ -356,9 +356,22 @@ final class AntigravityQuotaClient: ObservableObject {
     private func apply(_ snapshot: Snapshot) {
         state.planName = snapshot.planName ?? state.planName
         state.models = snapshot.models
-        state.lastSync = Int64(Date().timeIntervalSince1970)
+        let ts = Int64(Date().timeIntervalSince1970)
+        state.lastSync = ts
         state.error = nil
         backoff.succeeded()
+        let samples: [QuotaCycleEstimator.Sample] = snapshot.models.map { model in
+            .init(source: "antigravity", windowKey: model.label, ts: ts,
+                  usedPct: min(max(100 - model.remaining, 0), 100),
+                  resetAt: model.resetAt,
+                  windowSeconds: model.windowSeconds
+                      ?? Self.windowSeconds(resetAt: model.resetAt, now: ts))
+        }
+        if !samples.isEmpty {
+            DispatchQueue.global(qos: .utility).async {
+                Database.shared.insertQuotaSamples(samples)
+            }
+        }
     }
 
     nonisolated static func message(for error: CommandCodeQuotaClient.HTTPError) -> String {

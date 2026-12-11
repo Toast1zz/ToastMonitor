@@ -300,6 +300,23 @@ final class CodexQuotaClient: ObservableObject {
                     self.state.lastSync = Int64(now)
                     self.state.error = nil
                     self.backoff.succeeded()
+                    let ts = Int64(now)
+                    var samples: [QuotaCycleEstimator.Sample] = [
+                        .init(source: "codex", windowKey: parsed.primary.shortLabel, ts: ts,
+                              usedPct: Double(parsed.primary.usedPercent),
+                              resetAt: parsed.primary.resetAt,
+                              windowSeconds: parsed.primary.windowSeconds.map(Int64.init)),
+                    ]
+                    if let sec = parsed.secondary {
+                        samples.append(.init(source: "codex", windowKey: sec.shortLabel, ts: ts,
+                                             usedPct: Double(sec.usedPercent),
+                                             resetAt: sec.resetAt,
+                                             windowSeconds: sec.windowSeconds.map(Int64.init)))
+                    }
+                    let toStore = samples
+                    DispatchQueue.global(qos: .utility).async {
+                        Database.shared.insertQuotaSamples(toStore)
+                    }
                 }
             }
         }.resume()

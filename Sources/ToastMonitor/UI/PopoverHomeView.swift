@@ -110,9 +110,14 @@ struct PopoverHomeView: View {
     /// Daily usage for a year. The popover loads its own: AppState fills its heatmap only while the dashboard is visible.
     @State private var heatmapData: [Int64: Int64] = [:]
     @State private var detectedTools: [ToolKind] = []
+    /// Per-reset-cycle token/cost breakdowns keyed by QuotaWindow.id.
+    @State private var quotaCycles: [String: QuotaCycleEstimator.CycleSummary] = [:]
+    /// At most one quota window row is expanded inline at a time.
+    @State private var expandedQuotaWindowID: String?
     /// Whether the panel is visible. The view stays alive while hidden, so the
     /// minute tick and heatmap reload must stop or a 371-day aggregation runs every 60s.
     @State private var panelVisible = false
+    @ObservedObject private var panelFit = PopoverPanelFit.shared
     @State private var bodyContentHeight: CGFloat = 0
     @State private var scrollOffset: CGFloat = 0
     private let minuteTicker = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
@@ -183,7 +188,11 @@ struct PopoverHomeView: View {
                 // Cards fade out at the bottom edge while more content is below
                 // the viewport. A mask, not a colored overlay: the panel is
                 // translucent, so any fixed color would show as a band.
-                let overflows = bodyContentHeight > viewport.size.height + 1
+                // Only a height-limited panel really overflows; otherwise the
+                // panel is still growing to fit, and masking would hide the
+                // period selector's glass track for those frames.
+                let overflows = panelFit.heightLimited
+                    && bodyContentHeight > viewport.size.height + 1
                 let scrolledToEnd = bodyContentHeight + scrollOffset <= viewport.size.height + 1
                 let fading = overflows && !scrolledToEnd
                 ZStack(alignment: .bottom) {
@@ -202,8 +211,12 @@ struct PopoverHomeView: View {
                                     PopoverCard(title: "") {
                                         VStack(alignment: .leading, spacing: 14) {
                                             periodControl
-                                            hero
-                                            if !isSectionHidden("sources") { sourceBar }
+                                            // The bar sits as far below the Spent line
+                                            // as the first breakdown row sits below it.
+                                            VStack(alignment: .leading, spacing: 8) {
+                                                hero
+                                                if !isSectionHidden("sources") { sourceBar }
+                                            }
                                         }
                                     }
                                 }
@@ -262,10 +275,14 @@ struct PopoverHomeView: View {
             loadQuotaRowHidden()
             loadDetectedTools()
             reloadHeatmap()
+            reloadQuotaCycles()
         }
         .onChange(of: period) { selected in
             deepseek.select(selected.slot, configuration: periodSettings.configuration)
         }
+        .onChange(of: claudeQuota.state.lastSync) { _ in reloadQuotaCycles() }
+        .onChange(of: codexQuota.state.lastSync) { _ in reloadQuotaCycles() }
+        .onChange(of: antigravity.state.lastSync) { _ in reloadQuotaCycles() }
         .onReceive(NotificationCenter.default.publisher(for: TMNotifications.usagePeriodSettingsChanged)) { _ in
             deepseek.select(period.slot, configuration: periodSettings.configuration)
         }
@@ -276,6 +293,7 @@ struct PopoverHomeView: View {
             now = tick
             deepseek.select(period.slot, configuration: periodSettings.configuration, now: tick)
             reloadHeatmap()
+            reloadQuotaCycles()
         }
         .onReceive(NotificationCenter.default.publisher(for: TMNotifications.popoverVisibility)) { note in
             // Only a hidden -> visible transition reloads the heatmap; onAppear
@@ -289,11 +307,15 @@ struct PopoverHomeView: View {
                 if byTool.isEmpty && app.byToolAll.isEmpty { loadDetectedTools() }
                 deepseek.select(period.slot, configuration: periodSettings.configuration, now: now)
                 reloadHeatmap()
+                reloadQuotaCycles()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: CollectorEngine.didCollect)) { _ in
             if byTool.isEmpty && app.byToolAll.isEmpty {
                 loadDetectedTools()
+            }
+            if panelVisible {
+                reloadQuotaCycles()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: AccountsSettingsSection.quotaRowsChanged)) { _ in
@@ -302,9 +324,11 @@ struct PopoverHomeView: View {
         .onReceive(NotificationCenter.default.publisher(for: TMNotifications.databaseReplaced)) { _ in
             loadQuotaRowHidden()
             reloadHeatmap()
+            reloadQuotaCycles()
         }
         .onReceive(NotificationCenter.default.publisher(for: Database.didResetState)) { _ in
             reloadHeatmap()
+            reloadQuotaCycles()
         }
         .onReceive(NotificationCenter.default.publisher(for: Self.testPeriodNotification)) { note in
             guard let raw = note.object as? String else { return }
@@ -995,15 +1019,15 @@ struct PopoverHomeView: View {
     /// plans, a weekly Opus one) — each gets its own usage bar.
     private func claudeWindows(_ state: ClaudeQuotaClient.State) -> [QuotaWindow] {
         [
-            state.fiveHour.flatMap { window("5h", Double($0.usedPercent), reset: $0.resetAt, duration: 5 * 3600) },
-            state.sevenDay.flatMap { window("Weekly", Double($0.usedPercent), reset: $0.resetAt, duration: 7 * 86400) },
-            state.sevenDayOpus.flatMap { window("Opus", Double($0.usedPercent), reset: $0.resetAt, duration: 7 * 86400) },
+            state.fiveHour.flatMap { window("5h", Double($0.usedPercent), reset: $0.resetAt, duration: 5 * 3600, id: "claude:5h") },
+            state.sevenDay.flatMap { window("Weekly", Double($0.usedPercent), reset: $0.resetAt, duration: 7 * 86400, id: "claude:Weekly") },
+            state.sevenDayOpus.flatMap { window("Opus", Double($0.usedPercent), reset: $0.resetAt, duration: 7 * 86400, id: "claude:Opus") },
         ].compactMap { $0 }
     }
 
     /// A quota window: `usedPercent` always stores how much is used (0…100).
     private func window(_ label: String, _ usedPercent: Double?, reset: Int64?,
-                         duration: Int64? = nil) -> QuotaWindow? {
+                         duration: Int64? = nil, id: String = "") -> QuotaWindow? {
         guard let usedPercent, usedPercent.isFinite else { return nil }
         let nowSeconds = Int64(now.timeIntervalSince1970)
         let resetIn = reset.flatMap { $0 > nowSeconds ? Format.remaining($0 - nowSeconds) : nil }
@@ -1013,8 +1037,9 @@ struct PopoverHomeView: View {
             guard let reset, let duration, duration > 0, reset > nowSeconds else { return nil }
             return min(max(1 - Double(reset - nowSeconds) / Double(duration), 0), 1)
         }()
-        return QuotaWindow(label: label, usedPercent: min(max(usedPercent, 0), 100),
-                           resetIn: resetIn, elapsed: elapsed)
+        return QuotaWindow(id: id, label: label, usedPercent: min(max(usedPercent, 0), 100),
+                           resetIn: resetIn, elapsed: elapsed,
+                           cycle: id.isEmpty ? nil : quotaCycles[id])
     }
 
     private var codexWindowShortLabel: String {
@@ -1045,7 +1070,8 @@ struct PopoverHomeView: View {
         state.windows.compactMap { w in
             window(w.shortLabel, Double(w.usedPercent),
                    reset: w.resetAt,
-                   duration: w.windowSeconds.map(Int64.init))
+                   duration: w.windowSeconds.map(Int64.init),
+                   id: "codex:\(w.shortLabel)")
         }
     }
 
@@ -1196,7 +1222,8 @@ struct PopoverHomeView: View {
         let windows = state.displayLimits.compactMap { label, model in
             window(label, 100 - model.remaining, reset: model.resetAt,
                    duration: model.windowSeconds
-                       ?? AntigravityQuotaClient.windowSeconds(resetAt: model.resetAt, now: nowSeconds))
+                       ?? AntigravityQuotaClient.windowSeconds(resetAt: model.resetAt, now: nowSeconds),
+                   id: "antigravity:\(model.label)")
         }
         // "Not running" with a cached reading is not a problem worth a banner.
         let problem = state.error.flatMap { error -> RowProblem? in
@@ -1351,7 +1378,99 @@ struct PopoverHomeView: View {
         StatusRow(name: name, status: status, statusColor: statusColor,
                   critical: critical, resetSuffix: resetSuffix, subtitle: subtitle,
                   subtitleCritical: subtitleCritical, staleBadge: staleBadge,
-                  windows: windows, nameDetail: nameDetail, problem: problem, tint: tint)
+                  windows: windows, nameDetail: nameDetail, problem: problem, tint: tint,
+                  expandedWindowID: $expandedQuotaWindowID)
+    }
+
+    private struct CycleQuerySpec: Sendable {
+        let id: String
+        let source: String
+        let tool: String
+        let windowKey: String
+        let usedPercent: Double
+        let resetAt: Int64
+        let windowSeconds: Int64
+        let modelFilter: [String]?
+    }
+
+    private func reloadQuotaCycles() {
+        guard Database.shared.isReadableOpen else { return }
+        let nowSeconds = Int64(now.timeIntervalSince1970)
+        var specs: [CycleQuerySpec] = []
+
+        if claudeQuota.enabled {
+            let cs = claudeQuota.state
+            if let w = cs.fiveHour, let reset = w.resetAt {
+                specs.append(.init(id: "claude:5h", source: "claude", tool: "claude",
+                                   windowKey: "5h", usedPercent: Double(w.usedPercent),
+                                   resetAt: reset, windowSeconds: 5 * 3600, modelFilter: nil))
+            }
+            if let w = cs.sevenDay, let reset = w.resetAt {
+                specs.append(.init(id: "claude:Weekly", source: "claude", tool: "claude",
+                                   windowKey: "Weekly", usedPercent: Double(w.usedPercent),
+                                   resetAt: reset, windowSeconds: 7 * 86400, modelFilter: nil))
+            }
+            if let w = cs.sevenDayOpus, let reset = w.resetAt {
+                specs.append(.init(id: "claude:Opus", source: "claude", tool: "claude",
+                                   windowKey: "Opus", usedPercent: Double(w.usedPercent),
+                                   resetAt: reset, windowSeconds: 7 * 86400, modelFilter: ["opus"]))
+            }
+        }
+
+        if codexQuota.enabled {
+            for w in codexQuota.state.windows {
+                if let reset = w.resetAt, let dur = w.windowSeconds, dur > 0 {
+                    specs.append(.init(id: "codex:\(w.shortLabel)", source: "codex", tool: "codex",
+                                       windowKey: w.shortLabel, usedPercent: Double(w.usedPercent),
+                                       resetAt: reset, windowSeconds: Int64(dur), modelFilter: nil))
+                }
+            }
+        }
+
+        if antigravity.enabled {
+            for (_, model) in antigravity.state.displayLimits {
+                guard let reset = model.resetAt else { continue }
+                let dur = model.windowSeconds
+                    ?? AntigravityQuotaClient.windowSeconds(resetAt: reset, now: nowSeconds)
+                guard let dur, dur > 0 else { continue }
+                let filter: [String]? = model.families.isEmpty
+                    ? (model.name == "Gemini" ? ["gemini"] : nil)
+                    : model.families
+                specs.append(.init(id: "antigravity:\(model.label)", source: "antigravity",
+                                   tool: "antigravity", windowKey: model.label,
+                                   usedPercent: min(max(100 - model.remaining, 0), 100),
+                                   resetAt: reset, windowSeconds: dur, modelFilter: filter))
+            }
+        }
+
+        guard !specs.isEmpty else {
+            if !quotaCycles.isEmpty { quotaCycles = [:] }
+            return
+        }
+
+        let queries = specs
+        DispatchQueue.global(qos: .utility).async {
+            var next: [String: QuotaCycleEstimator.CycleSummary] = [:]
+            for spec in queries {
+                next[spec.id] = Database.shared.quotaCycleSummary(
+                    source: spec.source,
+                    tool: spec.tool,
+                    windowKey: spec.windowKey,
+                    usedPercent: spec.usedPercent,
+                    resetAt: spec.resetAt,
+                    windowSeconds: spec.windowSeconds,
+                    modelFilter: spec.modelFilter,
+                    now: nowSeconds
+                )
+            }
+            let result = next
+            DispatchQueue.main.async {
+                guard Database.shared.isReadableOpen else { return }
+                if self.quotaCycles != result {
+                    self.quotaCycles = result
+                }
+            }
+        }
     }
 
 }
@@ -1573,6 +1692,9 @@ private struct StatusRow: View {
     var problem: RowProblem?
     /// The service's color; every window bar of one service shares it.
     var tint: Color = .accentColor
+    /// Shared accordion state so at most one quota window drawer is open.
+    @Binding var expandedWindowID: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
@@ -1582,7 +1704,21 @@ private struct StatusRow: View {
                 VStack(alignment: .leading, spacing: 6) {
                     header
                     ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
-                        QuotaWindowLine(window: window, tint: tint)
+                        let expandable = !window.id.isEmpty && window.cycle != nil
+                        let expanded = expandable && expandedWindowID == window.id
+                        QuotaWindowLine(
+                            window: window,
+                            tint: tint,
+                            isExpanded: expanded,
+                            onToggle: expandable ? {
+                                // Same duration and curve as the panel's own resize
+                                // (PanelController), so rows below slide down
+                                // together with the panel's bottom edge.
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                                    expandedWindowID = expanded ? nil : window.id
+                                }
+                            } : nil
+                        )
                     }
                 }
             }
@@ -1807,6 +1943,7 @@ struct QuotaWindow {
     /// how much is used.
     static let showsRemainingKey = "popoverQuotaShowsRemaining"
 
+    var id: String = ""
     let label: String
     /// 0…100, how much of the window is used.
     let usedPercent: Double
@@ -1814,6 +1951,8 @@ struct QuotaWindow {
     let resetIn: String?
     /// 0…1, how much of the window's time has passed; nil if unknown.
     var elapsed: Double?
+    /// Per-reset-cycle token/cost summary for inline metric & expandable drawer.
+    var cycle: QuotaCycleEstimator.CycleSummary? = nil
 
     /// What a number or bar shows, 0…100, in the selected used or remaining mode.
     static func shownPercent(used: Double, showsRemaining: Bool) -> Double {
@@ -1828,8 +1967,8 @@ struct QuotaWindow {
 }
 
 /// ```
-/// 5h · resets in 4.3h                29%
-/// ████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+/// 5h       resets in 4.3h        12.4M / 78M    29%
+/// ████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
 /// ```
 /// The reset belongs to the window, so it sits with the window's name; the
 /// number sits at the end of the bar it measures, and the bar gets the full
@@ -1837,7 +1976,10 @@ struct QuotaWindow {
 private struct QuotaWindowLine: View {
     let window: QuotaWindow
     let tint: Color
+    var isExpanded: Bool = false
+    var onToggle: (() -> Void)? = nil
     @AppStorage(QuotaWindow.showsRemainingKey) private var showsRemaining = false
+    @State private var hovering = false
 
     private var shownPercent: Double {
         QuotaWindow.shownPercent(used: window.usedPercent, showsRemaining: showsRemaining)
@@ -1851,29 +1993,148 @@ private struct QuotaWindowLine: View {
         .primary
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                // Fixed label column so every "resets in" starts on the same
-                // vertical line, whether the window is "5h" or "Monthly".
-                Text(window.label)
-                    .font(TMType.regular(TMType.caption))
-                    .foregroundStyle(TMDesign.quiet)
-                    .frame(width: 58, alignment: .leading)
-                if let resetIn = window.resetIn {
-                    Text("resets in \(resetIn)")
-                        .font(TMType.number(TMType.caption))
-                        .foregroundStyle(TMDesign.quiet)
-                }
-                Spacer(minLength: 8)
-                Text("\(Int(shownPercent.rounded()))%")
-                    .font(TMType.number(TMType.caption, weight: .medium))
-                    .foregroundStyle(valueColor)
+    private var inlineTokenText: String? {
+        guard let cycle = window.cycle else { return nil }
+        if showsRemaining {
+            if let rem = cycle.estimatedRemainingTokens, rem > 0 {
+                return "\(Format.compact(rem)) left"
             }
-            QuotaBar(fillPercent: shownPercent,
-                     tint: effectiveTint,
-                     elapsed: window.barElapsed(showsRemaining: showsRemaining))
+            if cycle.localTokens > 0 {
+                return "\(Format.compact(cycle.localTokens)) used"
+            }
+            return nil
+        } else {
+            if let total = cycle.estimatedTotalTokens, total > 0 {
+                return "\(Format.compact(cycle.localTokens)) / \(Format.compact(total))"
+            }
+            if cycle.localTokens > 0 {
+                return Format.compact(cycle.localTokens)
+            }
+            return nil
         }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    // Fixed label column so every "resets in" starts on the same
+                    // vertical line, whether the window is "5h" or "Monthly".
+                    Text(window.label)
+                        .font(TMType.regular(TMType.caption))
+                        .foregroundStyle(TMDesign.quiet)
+                        .frame(width: 58, alignment: .leading)
+                    if let resetIn = window.resetIn {
+                        Text("resets in \(resetIn)")
+                            .font(TMType.number(TMType.caption))
+                            .foregroundStyle(TMDesign.quiet)
+                    }
+                    Spacer(minLength: 6)
+                    if let inlineTokenText {
+                        Text(inlineTokenText)
+                            .font(TMType.number(TMType.caption))
+                            .foregroundStyle(TMDesign.quiet)
+                            .lineLimit(1)
+                            .padding(.trailing, 8)
+                    }
+                    Text("\(Int(shownPercent.rounded()))%")
+                        .font(TMType.number(TMType.caption, weight: .medium))
+                        .foregroundStyle(valueColor)
+                        .frame(minWidth: 28, alignment: .trailing)
+                }
+                QuotaBar(fillPercent: shownPercent,
+                         tint: effectiveTint,
+                         elapsed: window.barElapsed(showsRemaining: showsRemaining))
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(onToggle != nil && (hovering || isExpanded) ? 0.045 : 0))
+            )
+            .padding(.horizontal, -4)
+            .padding(.vertical, -3)
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+            .onTapGesture { onToggle?() }
+
+            if isExpanded, let cycle = window.cycle {
+                QuotaCycleDrawer(cycle: cycle, showsRemaining: showsRemaining)
+                    .transition(.opacity)
+            }
+        }
+    }
+}
+
+/// Inline per-model capacity estimate table shown below a clicked quota window
+/// bar: answers "how much can I run in total, and how much is left" for each
+/// model in this pool, without historical usage clutter.
+private struct QuotaCycleDrawer: View {
+    let cycle: QuotaCycleEstimator.CycleSummary
+    let showsRemaining: Bool
+
+    private var rows: [(name: String, color: Color, remaining: Int64, total: Int64)] {
+        let caps = cycle.modelCapacities
+        let providers = Dictionary(uniqueKeysWithValues: caps.map { ($0.displayName, $0.provider) })
+        let colors = TMDesign.modelColors(for: caps.map(\.displayName), providersByDisplayName: providers)
+        return caps.map { cap in
+            (name: cap.displayName,
+             color: colors[cap.displayName] ?? TMDesign.accent,
+             remaining: cap.remainingTokens,
+             total: cap.totalTokens)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if rows.isEmpty {
+                Text("Calibrating model estimates…")
+                    .font(TMType.regular(TMType.micro))
+                    .foregroundStyle(TMDesign.quiet)
+            } else {
+                HStack(spacing: 6) {
+                    Spacer(minLength: 6)
+                    Text("Left")
+                        .font(TMType.regular(TMType.micro))
+                        .foregroundStyle(TMDesign.quiet)
+                        .frame(width: 56, alignment: .trailing)
+                    Text("Total")
+                        .font(TMType.regular(TMType.micro))
+                        .foregroundStyle(TMDesign.quiet)
+                        .frame(width: 56, alignment: .trailing)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(rows, id: \.name) { row in
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(row.color)
+                                .frame(width: 6, height: 6)
+                            Text(row.name)
+                                .font(TMType.regular(TMType.micro))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 6)
+                            Text(Format.compact(row.remaining))
+                                .font(TMType.number(TMType.micro, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .frame(width: 56, alignment: .trailing)
+                            Text(Format.compact(row.total))
+                                .font(TMType.number(TMType.micro))
+                                .foregroundStyle(TMDesign.quiet)
+                                .frame(width: 56, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        )
     }
 }
 
@@ -2270,3 +2531,4 @@ struct PopoverHeatmap: View {
             .accessibilityHidden(key == nil)
     }
 }
+

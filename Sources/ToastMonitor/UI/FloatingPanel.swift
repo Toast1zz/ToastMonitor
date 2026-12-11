@@ -45,6 +45,21 @@ private final class PanelSurfaceView: NSVisualEffectView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is unused") }
 }
 
+/// Whether the panel's content is taller than the screen allows, so the panel
+/// is held at its maximum height and the body has to scroll. The body's
+/// viewport alone can't tell: while the panel animates taller to fit new
+/// content, the content briefly overflows the still-short viewport.
+@MainActor
+final class PopoverPanelFit: ObservableObject {
+    static let shared = PopoverPanelFit()
+    @Published private(set) var heightLimited = false
+
+    func update(natural: CGFloat, available: CGFloat) {
+        let limited = natural > available + 1
+        if heightLimited != limited { heightLimited = limited }
+    }
+}
+
 @MainActor
 final class PanelController: NSObject, NSWindowDelegate {
     private static let panelWidth = TMLayout.popoverWidth
@@ -243,6 +258,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             natural: naturalContentHeight,
             available: visible.height - 12
         )
+        PopoverPanelFit.shared.update(natural: naturalContentHeight, available: visible.height - 12)
         desiredHeight = height
         panel.setFrame(
             NSRect(x: x, y: visible.maxY - 6 - height,
@@ -256,6 +272,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         let screen = statusItem?.button?.window?.screen ?? panel.screen ?? NSScreen.main
         let available = (screen?.visibleFrame.height ?? 800) - 12
         let target = Self.clampedHeight(natural: naturalHeight, available: available)
+        PopoverPanelFit.shared.update(natural: naturalHeight, available: available)
         guard abs(desiredHeight - target) > 1 else { return }
         desiredHeight = target
         guard panel.isVisible else { return }

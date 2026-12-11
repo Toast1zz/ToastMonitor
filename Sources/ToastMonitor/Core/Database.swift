@@ -566,6 +566,15 @@ final class Database: @unchecked Sendable {
           amount REAL NOT NULL,
           PRIMARY KEY (ts, currency)
         ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS quota_samples (
+          source TEXT NOT NULL,
+          window_key TEXT NOT NULL,
+          ts INTEGER NOT NULL,
+          used_pct REAL NOT NULL,
+          reset_at INTEGER,
+          window_seconds INTEGER,
+          PRIMARY KEY (source, window_key, ts)
+        ) WITHOUT ROWID;
         """) else {
             NSLog("[ToastMonitor] base table bootstrap failed")
             return
@@ -2675,6 +2684,203 @@ final class Database: @unchecked Sendable {
         return out
     }
 
+    // MARK: - Generic quota samples & per-cycle usage
+
+    static let quotaSampleRetention: Int64 = 90 * 86400
+
+    @discardableResult
+    func insertQuotaSamples(_ samples: [QuotaCycleEstimator.Sample]) -> Bool {
+        guard !samples.isEmpty else { return true }
+        lock.lock(); defer { lock.unlock() }
+        guard let db else { return false }
+        var stmt: OpaquePointer?
+        let sql = """
+        INSERT OR REPLACE INTO quota_samples
+        (source, window_key, ts, used_pct, reset_at, window_seconds)
+        VALUES (?,?,?,?,?,?);
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        var maxTsByKey: [String: (source: String, windowKey: String, ts: Int64)] = [:]
+        for s in samples {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            sqlite3_bind_text(stmt, 1, (s.source as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, (s.windowKey as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int64(stmt, 3, s.ts)
+            sqlite3_bind_double(stmt, 4, s.usedPct)
+            if let v = s.resetAt { sqlite3_bind_int64(stmt, 5, v) } else { sqlite3_bind_null(stmt, 5) }
+            if let v = s.windowSeconds { sqlite3_bind_int64(stmt, 6, v) } else { sqlite3_bind_null(stmt, 6) }
+            guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
+            let k = "\(s.source)|\(s.windowKey)"
+            if let prev = maxTsByKey[k] {
+                if s.ts > prev.ts { maxTsByKey[k] = (s.source, s.windowKey, s.ts) }
+            } else {
+                maxTsByKey[k] = (s.source, s.windowKey, s.ts)
+            }
+        }
+        var prune: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM quota_samples WHERE source = ? AND window_key = ? AND ts < ?;",
+                              -1, &prune, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(prune) }
+            for entry in maxTsByKey.values {
+                sqlite3_reset(prune)
+                sqlite3_clear_bindings(prune)
+                sqlite3_bind_text(prune, 1, (entry.source as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(prune, 2, (entry.windowKey as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int64(prune, 3, entry.ts - Self.quotaSampleRetention)
+                _ = sqlite3_step(prune)
+            }
+        }
+        return true
+    }
+
+    func quotaSamples(source: String, windowKey: String, since: Int64) -> [QuotaCycleEstimator.Sample] {
+        // Claude's 5h and Weekly history already lives in claude_quota_samples;
+        // read it directly so capacity calibration works on day 1.
+        if source == "claude" && (windowKey == "5h" || windowKey == "Weekly") {
+            return claudeQuotaSamples(since: since).compactMap { s in
+                if windowKey == "5h" {
+                    guard let pct = s.fiveHourPct else { return nil }
+                    return QuotaCycleEstimator.Sample(
+                        source: "claude", windowKey: "5h", ts: s.ts,
+                        usedPct: Double(pct), resetAt: s.fiveHourReset, windowSeconds: 5 * 3600
+                    )
+                } else {
+                    return QuotaCycleEstimator.Sample(
+                        source: "claude", windowKey: "Weekly", ts: s.ts,
+                        usedPct: Double(s.weeklyPct), resetAt: s.weeklyReset, windowSeconds: 7 * 86400
+                    )
+                }
+            }
+        }
+        lock.lock(); defer { lock.unlock() }
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        let sql = """
+        SELECT ts, used_pct, reset_at, window_seconds
+        FROM quota_samples
+        WHERE source = ? AND window_key = ? AND ts >= ?
+        ORDER BY ts;
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (source as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (windowKey as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(stmt, 3, since)
+        var out: [QuotaCycleEstimator.Sample] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let resetAt = sqlite3_column_type(stmt, 2) == SQLITE_NULL ? nil : sqlite3_column_int64(stmt, 2)
+            let winSec = sqlite3_column_type(stmt, 3) == SQLITE_NULL ? nil : sqlite3_column_int64(stmt, 3)
+            out.append(.init(source: source, windowKey: windowKey,
+                             ts: sqlite3_column_int64(stmt, 0),
+                             usedPct: sqlite3_column_double(stmt, 1),
+                             resetAt: resetAt,
+                             windowSeconds: winSec))
+        }
+        return out
+    }
+
+    func quotaCycleModelTotals(tool: String, start: Int64, end: Int64,
+                               modelFilter: [String]? = nil) -> [QuotaCycleEstimator.RawModelUsage] {
+        lock.lock(); defer { lock.unlock() }
+        guard let db else { return [] }
+        var stmt: OpaquePointer?
+        let sql = """
+        SELECT COALESCE(model, ''), SUM(\(ToolKind.totalTokensSQL)), SUM(cost)
+        FROM turns
+        WHERE tool = ? AND ts >= ? AND ts < ?
+        GROUP BY model;
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (tool as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(stmt, 2, start)
+        sqlite3_bind_int64(stmt, 3, end)
+        var out: [QuotaCycleEstimator.RawModelUsage] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let rawModel = SQLiteText.column(stmt, 0) ?? ""
+            guard !rawModel.isEmpty else { continue }
+            guard QuotaCycleEstimator.matchesModelFilter(rawModel, filter: modelFilter) else { continue }
+            let tokens = sqlite3_column_int64(stmt, 1)
+            let cost = sqlite3_column_double(stmt, 2)
+            if tokens > 0 || cost > 0 {
+                out.append(.init(rawModel: rawModel, tokens: tokens, apiCost: cost))
+            }
+        }
+        return out
+    }
+
+    func quotaIntervalLocalTotals(tool: String, samples: [QuotaCycleEstimator.Sample],
+                                  modelFilter: [String]? = nil) -> [QuotaCycleEstimator.IntervalLocal] {
+        guard samples.count > 1 else { return [] }
+        lock.lock(); defer { lock.unlock() }
+        guard let db else { return [] }
+        let intervalCount = samples.count - 1
+        var tokensByInterval = [Int64](repeating: 0, count: intervalCount)
+        var costByInterval = [Double](repeating: 0, count: intervalCount)
+        var stmt: OpaquePointer?
+        let sql = """
+        SELECT ts, COALESCE(model, ''), \(ToolKind.totalTokensSQL), cost
+        FROM turns
+        WHERE tool = ? AND ts >= ? AND ts <= ?
+        ORDER BY ts;
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (tool as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(stmt, 2, samples[0].ts)
+        sqlite3_bind_int64(stmt, 3, samples[intervalCount].ts)
+
+        var idx = 0
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let ts = sqlite3_column_int64(stmt, 0)
+            while idx < intervalCount && ts > samples[idx + 1].ts {
+                idx += 1
+            }
+            guard idx < intervalCount else { break }
+            guard ts >= samples[idx].ts else { continue }
+            if let modelFilter {
+                let rawModel = SQLiteText.column(stmt, 1) ?? ""
+                guard QuotaCycleEstimator.matchesModelFilter(rawModel, filter: modelFilter) else { continue }
+            }
+            tokensByInterval[idx] += max(0, sqlite3_column_int64(stmt, 2))
+            costByInterval[idx] += max(0, sqlite3_column_double(stmt, 3))
+        }
+        return (0..<intervalCount).map {
+            QuotaCycleEstimator.IntervalLocal(tokens: tokensByInterval[$0], apiCost: costByInterval[$0])
+        }
+    }
+
+    func quotaCycleSummary(
+        source: String,
+        tool: String,
+        windowKey: String,
+        usedPercent: Double,
+        resetAt: Int64,
+        windowSeconds: Int64,
+        modelFilter: [String]? = nil,
+        now: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> QuotaCycleEstimator.CycleSummary {
+        let windowStart = resetAt - windowSeconds
+        let rawModels = quotaCycleModelTotals(tool: tool, start: windowStart, end: resetAt, modelFilter: modelFilter)
+        let since = now - QuotaCycleEstimator.calibrationLookbackSeconds
+        let recentModels = quotaCycleModelTotals(tool: tool, start: since, end: now, modelFilter: modelFilter)
+        let samples = quotaSamples(source: source, windowKey: windowKey, since: since)
+        let locals = quotaIntervalLocalTotals(tool: tool, samples: samples, modelFilter: modelFilter)
+        return QuotaCycleEstimator.estimate(
+            source: source,
+            windowKey: windowKey,
+            usedPercent: usedPercent,
+            resetAt: resetAt,
+            windowSeconds: windowSeconds,
+            rawModels: rawModels,
+            recentModels: recentModels,
+            samples: samples,
+            intervalLocals: locals
+        )
+    }
+
     // MARK: - OpenCode Go quota snapshots
 
     struct OGSnapshot: Identifiable, Sendable {
@@ -3189,7 +3395,7 @@ final class Database: @unchecked Sendable {
             let tables = [
                 "turns", "sessions", "scan_state", "session_totals",
                 "openrouter_snapshots", "opencodego_snapshots", "subscriptions",
-                "claude_quota_samples", "perf_samples", "perf_cursors",
+                "claude_quota_samples", "quota_samples", "perf_samples", "perf_cursors",
                 "deepseek_balance_samples",
                 // Resets the AUTOINCREMENT counters for turns/subscriptions so
                 // re-imported ids start from 1 again.
