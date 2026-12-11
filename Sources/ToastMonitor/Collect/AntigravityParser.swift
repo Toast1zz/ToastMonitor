@@ -25,15 +25,23 @@ enum AntigravityParser {
         AntigravityQuotaClient.appDataDir().path
     }
 
-    static var conversationsDir: String { (root as NSString).appendingPathComponent("conversations") }
-    static var summariesPath: String { (root as NSString).appendingPathComponent("conversation_summaries.db") }
+    static var conversationsDir: String { conversationsDir(in: root) }
+    static var summariesPath: String { summariesPath(in: root) }
 
-    /// Conversation databases, newest last-modified first.
-    static func conversationPaths() -> [String] {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: conversationsDir) else { return [] }
+    static func conversationsDir(in root: String) -> String {
+        (root as NSString).appendingPathComponent("conversations")
+    }
+
+    static func summariesPath(in root: String) -> String {
+        (root as NSString).appendingPathComponent("conversation_summaries.db")
+    }
+
+    /// Conversation databases under `root`, sorted by path.
+    static func conversationPaths(in root: String = root) -> [String] {
+        let dir = conversationsDir(in: root)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
         return names.filter { $0.hasSuffix(".db") }
-            .map { (conversationsDir as NSString).appendingPathComponent($0) }
+            .map { (dir as NSString).appendingPathComponent($0) }
             .sorted()
     }
 
@@ -62,7 +70,7 @@ enum AntigravityParser {
     private final class ScanCacheStore: @unchecked Sendable {
         private let lock = NSLock()
         private var pathSignatures: [String: String] = [:]
-        private var summariesSignature: [UInt64: String] = [:]
+        private var summariesSignature: [String: String] = [:]
 
         func pathSignature(_ key: String) -> String? {
             lock.lock(); defer { lock.unlock() }
@@ -74,12 +82,12 @@ enum AntigravityParser {
             pathSignatures[key] = sig
         }
 
-        func summarySignature(_ scope: UInt64) -> String? {
+        func summarySignature(_ scope: String) -> String? {
             lock.lock(); defer { lock.unlock() }
             return summariesSignature[scope]
         }
 
-        func setSummarySignature(_ scope: UInt64, _ sig: String) {
+        func setSummarySignature(_ scope: String, _ sig: String) {
             lock.lock(); defer { lock.unlock() }
             summariesSignature[scope] = sig
         }
@@ -103,16 +111,21 @@ enum AntigravityParser {
         return "\(st.size):\(st.mtime):\(st.identity)|\(wal?.size ?? -1):\(wal?.mtime ?? -1)"
     }
 
-    static func scan(database: any ParserStateStore = Database.shared) -> (turns: [TurnRecord], sessions: [SessionInfo]) {
-        let summariesResult = loadSummaries()
+    /// Scans this Mac's Antigravity data, or with `root` and
+    /// `sourceInstance`, a copy pulled from another device.
+    static func scan(root: String = root, sourceInstance: String = "local",
+                     database: any ParserStateStore = Database.shared) -> (turns: [TurnRecord], sessions: [SessionInfo]) {
+        let summariesPath = summariesPath(in: root)
+        let summariesResult = loadSummaries(path: summariesPath)
         let summaries = summariesResult ?? [:]
         if summariesResult == nil {
             database.noteSkippedSourcePath(summariesPath)
         }
-        let paths = conversationPaths()
+        let paths = conversationPaths(in: root)
         let scope = database.cacheScopeID
+        let summaryScope = "\(scope):\(root)"
         let currentSummarySig = fileSignature(summariesPath) ?? ""
-        let summaryChanged = !currentSummarySig.isEmpty && scanCache.summarySignature(scope) != currentSummarySig
+        let summaryChanged = !currentSummarySig.isEmpty && scanCache.summarySignature(summaryScope) != currentSummarySig
 
         var turns: [TurnRecord] = []
         var sessions: [SessionInfo] = []
@@ -128,7 +141,8 @@ enum AntigravityParser {
             if let expectedSig, watermark >= 0, scanCache.pathSignature(cacheKey) == expectedSig {
                 continue
             }
-            let out = scan(path: path, summary: summaries[cascade], database: database)
+            let out = scan(path: path, summary: summaries[cascade], sourceInstance: sourceInstance,
+                           database: database)
             if out.failed {
                 openFailures += 1
                 database.noteSkippedSourcePath(path)
@@ -158,7 +172,7 @@ enum AntigravityParser {
                                             model: nil, created: 0, updated: 0))
             }
             database.onCommit {
-                scanCache.setSummarySignature(scope, currentSummarySig)
+                scanCache.setSummarySignature(summaryScope, currentSummarySig)
             }
         }
 
@@ -172,7 +186,7 @@ enum AntigravityParser {
         ((path as NSString).lastPathComponent as NSString).deletingPathExtension
     }
 
-    private static func scan(path: String, summary: Summary?,
+    private static func scan(path: String, summary: Summary?, sourceInstance: String,
                              database: any ParserStateStore) -> (turns: [TurnRecord], session: SessionInfo?, failed: Bool) {
         let cascade = cascadeID(path)
         let key = watermarkKey(cascade)
@@ -209,6 +223,7 @@ enum AntigravityParser {
                                     reasoningTokens: usage.thinking,
                                     cacheRead: usage.cacheRead, cacheWrite: 0,
                                     cost: cost ?? 0,
+                                    sourceInstance: sourceInstance,
                                     eventID: "antigravity:\(identity)",
                                     costQuality: cost == nil ? "unknown" : "estimated",
                                     usageMerge: .keepGreater))
@@ -310,7 +325,7 @@ enum AntigravityParser {
 
     /// cascade id → title and workspace folder name.
     /// Returns `nil` when the summaries database exists but cannot be opened/read.
-    static func loadSummaries() -> [String: Summary]? {
+    static func loadSummaries(path summariesPath: String = summariesPath) -> [String: Summary]? {
         guard FileManager.default.fileExists(atPath: summariesPath) else { return [:] }
         guard let db = SQLiteReadOnly.open(summariesPath) else { return nil }
         defer { sqlite3_close(db) }

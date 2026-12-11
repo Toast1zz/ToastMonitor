@@ -2785,8 +2785,12 @@ final class Database: @unchecked Sendable {
         return out
     }
 
+    /// Turns pulled from another computer count toward this Mac's quota only
+    /// from `otherComputerSince` on: before the user says that computer uses
+    /// the same account, its usage may belong to a different quota.
     func quotaCycleModelTotals(tool: String, start: Int64, end: Int64,
-                               modelFilter: [String]? = nil) -> [QuotaCycleEstimator.RawModelUsage] {
+                               modelFilter: [String]? = nil,
+                               otherComputerSince: Int64 = .max) -> [QuotaCycleEstimator.RawModelUsage] {
         lock.lock(); defer { lock.unlock() }
         guard let db else { return [] }
         var stmt: OpaquePointer?
@@ -2796,6 +2800,7 @@ final class Database: @unchecked Sendable {
                SUM(cache_write)
         FROM turns
         WHERE tool = ? AND ts >= ? AND ts < ?
+          AND (source_instance NOT LIKE 'ssh:%' OR ts >= ?)
         GROUP BY model;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -2803,6 +2808,7 @@ final class Database: @unchecked Sendable {
         sqlite3_bind_text(stmt, 1, (tool as NSString).utf8String, -1, SQLITE_TRANSIENT)
         sqlite3_bind_int64(stmt, 2, start)
         sqlite3_bind_int64(stmt, 3, end)
+        sqlite3_bind_int64(stmt, 4, otherComputerSince)
         var out: [QuotaCycleEstimator.RawModelUsage] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let rawModel = SQLiteText.column(stmt, 0) ?? ""
@@ -2822,7 +2828,8 @@ final class Database: @unchecked Sendable {
     }
 
     func quotaIntervalLocalTotals(tool: String, samples: [QuotaCycleEstimator.Sample],
-                                  modelFilter: [String]? = nil) -> [QuotaCycleEstimator.IntervalLocal] {
+                                  modelFilter: [String]? = nil,
+                                  otherComputerSince: Int64 = .max) -> [QuotaCycleEstimator.IntervalLocal] {
         guard samples.count > 1 else { return [] }
         lock.lock(); defer { lock.unlock() }
         guard let db else { return [] }
@@ -2834,6 +2841,7 @@ final class Database: @unchecked Sendable {
         SELECT ts, COALESCE(model, ''), \(ToolKind.totalTokensSQL), cost
         FROM turns
         WHERE tool = ? AND ts >= ? AND ts <= ?
+          AND (source_instance NOT LIKE 'ssh:%' OR ts >= ?)
         ORDER BY ts;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -2841,6 +2849,7 @@ final class Database: @unchecked Sendable {
         sqlite3_bind_text(stmt, 1, (tool as NSString).utf8String, -1, SQLITE_TRANSIENT)
         sqlite3_bind_int64(stmt, 2, samples[0].ts)
         sqlite3_bind_int64(stmt, 3, samples[intervalCount].ts)
+        sqlite3_bind_int64(stmt, 4, otherComputerSince)
 
         var idx = 0
         while sqlite3_step(stmt) == SQLITE_ROW {
@@ -2873,11 +2882,15 @@ final class Database: @unchecked Sendable {
         now: Int64 = Int64(Date().timeIntervalSince1970)
     ) -> QuotaCycleEstimator.CycleSummary {
         let windowStart = resetAt - windowSeconds
-        let rawModels = quotaCycleModelTotals(tool: tool, start: windowStart, end: resetAt, modelFilter: modelFilter)
+        let other = AntigravityRemoteSync.sameAccountSince(setting(AntigravityRemoteSync.sameAccountKey))
+        let rawModels = quotaCycleModelTotals(tool: tool, start: windowStart, end: resetAt,
+                                              modelFilter: modelFilter, otherComputerSince: other)
         let since = now - QuotaCycleEstimator.calibrationLookbackSeconds
-        let recentModels = quotaCycleModelTotals(tool: tool, start: since, end: now, modelFilter: modelFilter)
+        let recentModels = quotaCycleModelTotals(tool: tool, start: since, end: now,
+                                                 modelFilter: modelFilter, otherComputerSince: other)
         let samples = quotaSamples(source: source, windowKey: windowKey, since: since)
-        let locals = quotaIntervalLocalTotals(tool: tool, samples: samples, modelFilter: modelFilter)
+        let locals = quotaIntervalLocalTotals(tool: tool, samples: samples, modelFilter: modelFilter,
+                                              otherComputerSince: other)
         return QuotaCycleEstimator.estimate(
             source: source,
             windowKey: windowKey,

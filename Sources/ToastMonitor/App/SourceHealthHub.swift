@@ -17,6 +17,7 @@ struct SourceHealth: Identifiable, Equatable {
     /// failing source instead of reporting only a count.
     var displayName: String {
         if tool == "remote-feed" { return "Remote Feed" }
+        if tool == "antigravity-ssh" { return "Antigravity (other computer)" }
         return ToolKind(rawValue: tool)?.displayName ?? tool
     }
     var isStale: Bool {

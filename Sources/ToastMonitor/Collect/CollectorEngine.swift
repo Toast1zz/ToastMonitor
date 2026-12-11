@@ -408,6 +408,20 @@ final class CollectorEngine: @unchecked Sendable {
                scan: { AntigravityParser.scan(database: $0) },
                signaturePaths: antigravityDBs + [AntigravityParser.summariesPath])
 
+        // Antigravity on another computer, pulled over SSH into a mirror.
+        AntigravityRemoteSync.shared.maybeSync()
+        if let mirror = AntigravityRemoteSync.shared.readyMirror {
+            let mirrorDBs = AntigravityParser.conversationPaths(in: mirror.root)
+            let mirrorSummaries = AntigravityParser.summariesPath(in: mirror.root)
+            ingest("antigravity-ssh", preflight: {
+                       mirrorDBs.contains { self.sourceChanged($0) } || self.sourceChanged(mirrorSummaries)
+                   },
+                   sourcePaths: mirrorDBs.flatMap { [$0, $0 + "-wal"] },
+                   scan: { AntigravityParser.scan(root: mirror.root, sourceInstance: mirror.sourceInstance,
+                                                  database: $0) },
+                   signaturePaths: mirrorDBs + [mirrorSummaries])
+        }
+
         // DeepSeek Harness: incremental raw event logs when a zstd CLI is
         // available, otherwise the JSON projection cache. The mode is sticky
         // (see DSHParser.resolveMode) so the two accounting paths never mix.

@@ -703,15 +703,18 @@ struct PerformanceView: View {
                 ? TableSort(column: column, ascending: !ascending)
                 : TableSort(column: column, ascending: column.startsAscending)
         } label: {
-            HStack(spacing: 3) {
-                Text(title)
-                    .lineLimit(1)
-                // Always laid out so switching columns never shifts the header.
-                Image(systemName: active && ascending ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
-                    .opacity(active ? 1 : 0)
-            }
-            .contentShape(Rectangle())
+            // The title alone sets the width, so it ends where the numbers
+            // under it end; the sort chevron hangs into the column gap and
+            // never shifts the header.
+            Text(title)
+                .lineLimit(1)
+                .overlay(alignment: .trailing) {
+                    Image(systemName: active && ascending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .opacity(active ? 1 : 0)
+                        .alignmentGuide(.trailing) { $0[.leading] - 3 }
+                }
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityValue(active ? (ascending ? "Ascending" : "Descending") : "")

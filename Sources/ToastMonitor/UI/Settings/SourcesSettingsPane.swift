@@ -47,6 +47,8 @@ struct SourcesSettingsPane: View {
                 feedDisabled = false
             }
 
+        AntigravityRemoteSection()
+
         CollectorStatusSection(remoteSources: effectiveSources)
     }
 
@@ -454,6 +456,73 @@ struct DataSettingsPane: View {
                     refreshPreviewQuietly()
                 }
             }
+        }
+    }
+}
+
+/// Antigravity on another computer (a Steam Deck, a Linux box, another
+/// Mac), pulled over SSH with this Mac's own keys.
+private struct AntigravityRemoteSection: View {
+    @ObservedObject private var sync = AntigravityRemoteSync.shared
+    @State private var host = ""
+    @State private var problem: String?
+    @State private var saved = false
+
+    var body: some View {
+        Section {
+            HStack {
+                TextField("SSH host", text: $host, prompt: Text("deck@steamdeck.local"))
+                    .autocorrectionDisabled()
+                    .onSubmit(save)
+                Button("Save", action: save)
+                Button {
+                    sync.sync()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(sync.host == nil || sync.status.syncing)
+                .accessibilityLabel("Pull now")
+            }
+            Toggle("Same Google account as this Mac", isOn: Binding(
+                get: { sync.sameAccount },
+                set: { sync.setSameAccount($0) }
+            ))
+            .disabled(sync.host == nil)
+        } header: {
+            Text("Antigravity on Another Computer")
+        } footer: {
+            status
+        }
+        .onAppear { host = Database.shared.setting(AntigravityRemoteSync.hostKey) ?? "" }
+        .onChange(of: host) { _ in
+            problem = nil
+            saved = false
+        }
+    }
+
+    private func save() {
+        let raw = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let reason = AntigravityRemoteSync.hostProblem(raw) {
+            problem = reason
+            return
+        }
+        saved = AntigravityRemoteSync.shared.setHost(raw)
+        problem = saved ? nil : "Save failed"
+    }
+
+    @ViewBuilder
+    private var status: some View {
+        let st = sync.status
+        if let problem {
+            Text(problem).foregroundStyle(TMDesign.danger)
+        } else if st.syncing {
+            Text("Pulling…")
+        } else if let err = st.error {
+            Text(err).foregroundStyle(TMDesign.danger)
+        } else if st.lastSync > 0 {
+            Text("Synced \(Format.dateTime(st.lastSync))")
+        } else if saved {
+            Text(host.isEmpty ? "Off" : "Saved").foregroundStyle(TMDesign.accent)
         }
     }
 }
