@@ -265,10 +265,16 @@ final class QuotaAlertManager: ObservableObject {
                                   remaining: Double(100 - used),
                                   resetAt: ClaudeQuotaClient.shared.state.sevenDay?.resetAt))
         }
-        if CodexQuotaClient.shared.enabled,
-           let used = CodexQuotaClient.shared.state.primaryPct {
-            readings.append(.init(id: "codex", name: "Codex",
-                                  remaining: Double(100 - used), resetAt: CodexQuotaClient.shared.state.resetAt))
+        if CodexQuotaClient.shared.enabled {
+            let cx = CodexQuotaClient.shared.state
+            if let primary = cx.primary {
+                readings.append(.init(id: "codex", name: "ChatGPT \(primary.shortLabel)",
+                                      remaining: Double(100 - primary.usedPercent), resetAt: primary.resetAt))
+            }
+            if let secondary = cx.secondary {
+                readings.append(.init(id: "codex-secondary", name: "ChatGPT \(secondary.shortLabel)",
+                                      remaining: Double(100 - secondary.usedPercent), resetAt: secondary.resetAt))
+            }
         }
         if let used = OpenCodeGoClient.shared.state.monthlyPct {
             readings.append(.init(id: "opencode-go", name: "OpenCode Go",

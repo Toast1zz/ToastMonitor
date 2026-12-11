@@ -99,8 +99,8 @@ final class AuditWave1And2RegressionTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(Pricing.estimate(model: "o1", input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0)), 15.0, accuracy: 0.0001)
         XCTAssertNil(Pricing.estimate(model: "claude-sonnet-4-extra", input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0))
         XCTAssertNil(Pricing.estimate(model: "claude-sonnet-4-9", input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0))
-        XCTAssertEqual(ModelName.display("claude-opus-4-6[1m]"), "Opus 4.6")
-        XCTAssertEqual(ModelName.display("us.anthropic.claude-sonnet-4-5-20250929-v1:0"), "Sonnet 4.5")
+        XCTAssertEqual(ModelName.display("claude-opus-4-6[1m]"), "Claude Opus 4.6")
+        XCTAssertEqual(ModelName.display("us.anthropic.claude-sonnet-4-5-20250929-v1:0"), "Claude Sonnet 4.5")
         XCTAssertEqual(ModelProvider.name(for: "us.anthropic.claude-sonnet-4-5-20250929-v1:0"), "Anthropic")
         XCTAssertEqual(ModelProvider.name(for: "o1-preview"), "OpenAI")
     }

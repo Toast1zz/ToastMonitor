@@ -247,23 +247,14 @@ struct PlansView: View {
         let cx = codexQuota.state
         let sub = SubscriptionMath.activeCodexSubscription(in: app.subscriptions, now: now)
         let customTitle = codexCustomName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = customTitle.isEmpty ? "Codex" : customTitle
+        let title = customTitle.isEmpty ? "ChatGPT" : customTitle
         let planLabel = CodexPlanName.tier(apiPlan: cx.planType) ?? sub.flatMap(CodexPlanName.tier(subscription:))
-        let windowLabel: String = {
-            guard let s = cx.windowSeconds else { return "Limit" }
-            if s >= 7 * 86400 { return "Weekly" }
-            if s >= 86400 { return "\(s / 86400)d" }
-            if s >= 3600 { return "\(s / 3600)h" }
-            return "Limit"
-        }()
-        let windows = [
-            cx.primaryPct.map {
-                makeWindow(label: windowLabel,
-                           usedPercent: Double($0),
-                           resetAt: cx.resetAt,
-                           duration: cx.windowSeconds.map(Int64.init))
-            },
-        ].compactMap { $0 }
+        let windows = cx.windows.map { w in
+            makeWindow(label: w.shortLabel,
+                       usedPercent: Double(w.usedPercent),
+                       resetAt: w.resetAt,
+                       duration: w.windowSeconds.map(Int64.init))
+        }
         let footnote: String? = windows.isEmpty && sub != nil
             ? "Subscribed · \(Format.money(sub!.price))/\(Self.cycleSuffix(sub!.cycle))"
             : nil

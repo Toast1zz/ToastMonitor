@@ -1,6 +1,6 @@
 import Foundation
 
-/// Reader-friendly model names for display ("claude-opus-5-5" → "Opus 5.5").
+/// Reader-friendly model names for display ("claude-opus-5-5" → "Claude Opus 5.5").
 ///
 /// Display only: the raw id stays in the database, where pricing and
 /// aggregation depend on it. Different raw ids that read the same ("deepseek-v4-flash"
@@ -110,7 +110,7 @@ enum ModelName {
         return words.joined(separator: " ")
     }
 
-    /// "Opus 5.5" from the tokens after "claude" (family and version in any
+    /// "Claude Opus 5.5" from the tokens after "claude" (family and version in any
     /// order: "opus-5-5", or the older "3-5-sonnet"). Nil when no family.
     private static func claude(_ tokens: [String]) -> String? {
         guard let family = tokens.first(where: { claudeFamilies.contains($0) }) else { return nil }
@@ -127,7 +127,7 @@ enum ModelName {
             }
         }
         let name = family.prefix(1).uppercased() + family.dropFirst()
-        return ([name] + (version.isEmpty ? [] : [version]) + extras).joined(separator: " ")
+        return (["Claude", name] + (version.isEmpty ? [] : [version]) + extras).joined(separator: " ")
     }
 
     /// "qwen3.7" → ["qwen", "3.7"] for a known brand; nil otherwise.

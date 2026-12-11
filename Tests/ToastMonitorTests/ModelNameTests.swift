@@ -4,13 +4,13 @@ import XCTest
 final class ModelNameTests: XCTestCase {
     /// Every distinct model id seen in a real store, with what a reader should see.
     private let table: [(raw: String, shown: String)] = [
-        ("claude-opus-5-5", "Opus 5.5"),
-        ("claude-opus-5", "Opus 5"),
-        ("claude-opus-4-8", "Opus 4.8"),
-        ("claude-sonnet-5-5", "Sonnet 5.5"),
-        ("claude-sonnet-5", "Sonnet 5"),
-        ("claude-sonnet-4-6", "Sonnet 4.6"),
-        ("claude-fable-5", "Fable 5"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+        ("claude-opus-5", "Claude Opus 5"),
+        ("claude-opus-4-8", "Claude Opus 4.8"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("claude-sonnet-5", "Claude Sonnet 5"),
+        ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+        ("claude-fable-5", "Claude Fable 5"),
         ("gpt-5.6-sol", "GPT-5.6 Sol"),
         ("gpt-5.6-luna", "GPT-5.6 Luna"),
         ("gpt-5.6-terra", "GPT-5.6 Terra"),
@@ -64,11 +64,11 @@ final class ModelNameTests: XCTestCase {
     }
 
     func testSnapshotDateIsDropped() {
-        XCTAssertEqual(ModelName.display("claude-sonnet-4-5-20250929"), "Sonnet 4.5")
+        XCTAssertEqual(ModelName.display("claude-sonnet-4-5-20250929"), "Claude Sonnet 4.5")
     }
 
     func testOlderClaudeOrderPutsVersionFirst() {
-        XCTAssertEqual(ModelName.display("claude-3-5-sonnet-20241022"), "Sonnet 3.5")
+        XCTAssertEqual(ModelName.display("claude-3-5-sonnet-20241022"), "Claude Sonnet 3.5")
     }
 
     func testEmptyAndOddInputDoNotCrash() {
@@ -87,7 +87,7 @@ final class ModelNameTests: XCTestCase {
             "claude-opus-5-5-thinking",
             "Claude Opus 5.5 (Medium)",
         ] {
-            XCTAssertEqual(ModelName.display(spelling), "Opus 5.5", "spelling: \(spelling)")
+            XCTAssertEqual(ModelName.display(spelling), "Claude Opus 5.5", "spelling: \(spelling)")
         }
         XCTAssertEqual(ModelName.display("gemini-4-hydrogen"), "Gemini 4 Hydrogen")
         XCTAssertEqual(ModelName.display("gemini-4-hydrogen-tiered-high"), "Gemini 4 Hydrogen")

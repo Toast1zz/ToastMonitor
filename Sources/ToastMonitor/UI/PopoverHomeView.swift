@@ -1018,11 +1018,7 @@ struct PopoverHomeView: View {
     }
 
     private var codexWindowShortLabel: String {
-        guard let s = codexQuota.state.windowSeconds else { return "Limit" }
-        if s >= 7 * 86400 { return "Weekly" }
-        if s >= 86400 { return "\(s / 86400)d" }
-        if s >= 3600 { return "\(s / 3600)h" }
-        return "Limit"
+        CodexQuotaClient.Window.shortLabel(for: codexQuota.state.windowSeconds)
     }
 
     private func claudeSubtitle(_ state: ClaudeQuotaClient.State) -> String? {
@@ -1040,13 +1036,17 @@ struct PopoverHomeView: View {
         return "Claude"
     }
 
-    /// Window label derives from limit_window_seconds: 604800 = weekly (Plus today).
+    /// Window label derives from limit_window_seconds: 18000 = 5h, 604800 = weekly.
     private var windowLabel: String {
-        guard let s = codexQuota.state.windowSeconds else { return "limit" }
-        if s >= 7 * 86400 { return "weekly" }
-        if s >= 86400 { return "every \(s / 86400) days" }
-        if s >= 3600 { return "every \(s / 3600) hours" }
-        return "limit"
+        CodexQuotaClient.Window.longLabel(for: codexQuota.state.windowSeconds)
+    }
+
+    private func codexWindows(_ state: CodexQuotaClient.State) -> [QuotaWindow] {
+        state.windows.compactMap { w in
+            window(w.shortLabel, Double(w.usedPercent),
+                   reset: w.resetAt,
+                   duration: w.windowSeconds.map(Int64.init))
+        }
     }
 
     private var codexStatusRow: some View {
@@ -1075,16 +1075,18 @@ struct PopoverHomeView: View {
         } else if let sub {
             status = "Subscribed · \(Format.money(sub.price))/mo"
         }
+        let subtitle = state.secondary.map { "\(100 - $0.usedPercent)% \($0.shortLabel.lowercased()) left" }
+        let subtitleCritical = state.secondary.map { 100 - $0.usedPercent < 20 } ?? false
         let name = CodexPlanName.resolve(custom: codexCustomName, apiPlan: state.planType,
                                          subscription: sub)
         return statusRow(name: name, status: status, tint: ToolKind.codex.color,
                          statusColor: .primary,
                          critical: remaining.map { $0 < 20 } ?? false,
                          resetSuffix: resetSuffix,
+                         subtitle: subtitle,
+                         subtitleCritical: subtitleCritical,
                          staleBadge: staleBadge,
-                         windows: [window(codexWindowShortLabel, state.primaryPct.map(Double.init),
-                                          reset: state.resetAt,
-                                          duration: state.windowSeconds.map(Int64.init))].compactMap { $0 },
+                         windows: codexWindows(state),
                          problem: state.error.map { RowProblem.from(service: name, error: $0, accountKey: "codex") })
     }
 
@@ -1601,12 +1603,6 @@ private struct StatusRow: View {
                 .font(TMType.medium(TMType.body))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
-            if critical || subtitleCritical {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(TMDesign.warning)
-                    .accessibilityHidden(true)
-            }
             if let problem { RowProblemButton(problem: problem) }
             Spacer(minLength: 8)
             if let staleBadge {

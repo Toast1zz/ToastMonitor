@@ -290,7 +290,7 @@ final class PerfCollectorTests: XCTestCase {
         let built = PerformanceView.build(points, range: .d7)
         XCTAssertEqual(built.calls, 5)
         XCTAssertEqual(built.providers.last, ModelProvider.other)
-        XCTAssertEqual(built.rows.first?.model, "Opus 5.5")
+        XCTAssertEqual(built.rows.first?.model, "Claude Opus 5.5")
         XCTAssertEqual(try XCTUnwrap(built.rows.first?.ttftP90Ms), 2_800, accuracy: 0.001)
 
         let byP90 = PerformanceView.sorted(
@@ -359,6 +359,6 @@ final class PerfCollectorTests: XCTestCase {
             by: .init(column: .speed, ascending: false),
             speedMode: .endToEnd
         )
-        XCTAssertEqual(byEndToEnd.first?.model, "Opus 5.5")
+        XCTAssertEqual(byEndToEnd.first?.model, "Claude Opus 5.5")
     }
 }
