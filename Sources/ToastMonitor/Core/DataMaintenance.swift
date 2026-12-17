@@ -17,7 +17,7 @@ enum DataMaintenance {
         return base.appendingPathComponent("ToastMonitor/Backups", isDirectory: true)
     }
 
-    /// Logs a rebuild can read back: only these sessions are ever removed.
+    /// Only local sources participate in a manual replay.
     private static func localLogs() -> (claude: [String], codex: [String]) {
         let claude = ToolKind.claude.sourceIsRemote ? [] :
             (FileScanner.listFiles(ClaudeCodeParser.root, maxDepth: 4)
@@ -61,6 +61,15 @@ enum DataMaintenance {
             let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
             let url = directory.appendingPathComponent(
                 "toastmonitor-\(String(safeLabel))-\(formatter.string(from: date))-\(suffix).db.\(compressedExtension)")
+            // Large snapshots remain ordinary SQLite files. The decoder
+            // enforces its allocation limit even for untrusted old archives.
+            guard let size = FileScanner.fileStat(staging.path)?.size else { return nil }
+            if size > maxExpandedBytes {
+                let raw = url.deletingPathExtension()
+                guard passesIntegrityCheck(staging), Darwin.link(staging.path, raw.path) == 0 else { return nil }
+                pruneBackups(in: directory)
+                return raw.path
+            }
             if compress(staging, to: url) {
                 pruneBackups(in: directory)
                 return url.path
@@ -71,39 +80,37 @@ enum DataMaintenance {
     }
 
     static let compressedExtension = "lzfse"
+    static let routineBackupStatusDidChangeNotification = Notification.Name("ToastMonitorRoutineBackupStatusDidChange")
 
     private static let routineLock = NSLock()
-    nonisolated(unsafe) private static var lastRoutineAttempt: [String: Int64] = [:]
+    nonisolated(unsafe) private static var runningBackups: Set<String> = []
+    nonisolated(unsafe) private static var retryAfter: [String: Int64] = [:]
+    static let maxExpandedBytes: Int64 = 2 * 1024 * 1024 * 1024
 
-    /// Writes `source` compressed to a private staging file first, verifies
-    /// LZFSE header/footer markers, and atomically links into `destination`.
+    /// Publish only an archive that round-trips to the verified snapshot.
     @discardableResult
-    static func compress(_ source: URL, to destination: URL) -> Bool {
-        guard let data = NSData(contentsOf: source),
-              let packed = try? data.compressed(using: .lzfse) else { return false }
-        let packedData = packed as Data
-        guard isValidLZFSEBytes(packedData) else { return false }
-        let temp = destination.deletingLastPathComponent()
-            .appendingPathComponent(".compress-\(UUID().uuidString).tmp")
-        let descriptor = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-        guard descriptor >= 0 else { return false }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        do {
-            try handle.write(contentsOf: packedData)
-            try handle.synchronize()
-        } catch {
-            try? FileManager.default.removeItem(at: temp)
-            return false
+    static func compress(_ source: URL, to destination: URL, limit: Int64 = maxExpandedBytes) -> Bool {
+        let fm = FileManager.default
+        let base = destination.deletingLastPathComponent()
+        let temp = base.appendingPathComponent(".compress-\(UUID().uuidString).lzfse")
+        let check = base.appendingPathComponent(".verify-\(UUID().uuidString).db")
+        defer {
+            try? fm.removeItem(at: temp)
+            try? fm.removeItem(at: check)
         }
-        let linked = Darwin.link(temp.path, destination.path) == 0
-        try? FileManager.default.removeItem(at: temp)
-        return linked
+        guard let size = FileScanner.fileStat(source.path)?.size, size > 0, size <= min(limit, maxExpandedBytes),
+              transcode(source, to: temp, operation: COMPRESSION_STREAM_ENCODE),
+              isBackupFile(temp), expand(temp, to: check),
+              fm.contentsEqual(atPath: source.path, andPath: check.path),
+              passesIntegrityCheck(check) else { return false }
+        return Darwin.link(temp.path, destination.path) == 0
     }
 
-    private static let maxExpandedBytes: Int64 = 2 * 1024 * 1024 * 1024
-
-    /// Expands a compressed backup to a private file via bounded streaming LZFSE.
     static func expand(_ source: URL, to destination: URL) -> Bool {
+        transcode(source, to: destination, operation: COMPRESSION_STREAM_DECODE)
+    }
+
+    private static func transcode(_ source: URL, to destination: URL, operation: compression_stream_operation) -> Bool {
         guard let input = FileHandle(forReadingAtPath: source.path) else { return false }
         defer { try? input.close() }
         let descriptor = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
@@ -113,7 +120,7 @@ enum DataMaintenance {
         let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
         defer { stream.deallocate() }
         memset(stream, 0, MemoryLayout<compression_stream>.size)
-        guard compression_stream_init(stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZFSE) == COMPRESSION_STATUS_OK else {
+        guard compression_stream_init(stream, operation, COMPRESSION_LZFSE) == COMPRESSION_STATUS_OK else {
             try? FileManager.default.removeItem(at: destination)
             return false
         }
@@ -123,6 +130,7 @@ enum DataMaintenance {
         let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: dstCapacity)
         defer { dstBuffer.deallocate() }
 
+        let outputLimit = operation == COMPRESSION_STREAM_DECODE ? maxExpandedBytes : Int64.max
         var totalWritten: Int64 = 0
         var inputEOF = false
         stream.pointee.src_size = 0
@@ -130,7 +138,11 @@ enum DataMaintenance {
         while true {
             var readChunk: Data?
             if stream.pointee.src_size == 0 && !inputEOF {
-                readChunk = try? autoreleasepool { try input.read(upToCount: 64 * 1024) }
+                do { readChunk = try autoreleasepool { try input.read(upToCount: 64 * 1024) } }
+                catch {
+                    try? FileManager.default.removeItem(at: destination)
+                    return false
+                }
                 if let chunk = readChunk, !chunk.isEmpty {
                     // Processed below via withUnsafeBytes while readChunk stays alive for this iteration.
                 } else {
@@ -152,7 +164,7 @@ enum DataMaintenance {
                         let produced = dstCapacity - stream.pointee.dst_size
                         if produced > 0 {
                             totalWritten += Int64(produced)
-                            if totalWritten > maxExpandedBytes { return COMPRESSION_STATUS_ERROR }
+                            if totalWritten > outputLimit { return COMPRESSION_STATUS_ERROR }
                             do {
                                 try output.write(contentsOf: Data(bytesNoCopy: dstBuffer, count: produced, deallocator: .none))
                             } catch {
@@ -171,7 +183,7 @@ enum DataMaintenance {
                 let produced = dstCapacity - stream.pointee.dst_size
                 if produced > 0 {
                     totalWritten += Int64(produced)
-                    if totalWritten > maxExpandedBytes {
+                    if totalWritten > outputLimit {
                         try? FileManager.default.removeItem(at: destination)
                         return false
                     }
@@ -185,8 +197,11 @@ enum DataMaintenance {
             }
 
             if stepStatus == COMPRESSION_STATUS_END {
-                try? output.synchronize()
-                return true
+                do { try output.synchronize(); return true }
+                catch {
+                    try? FileManager.default.removeItem(at: destination)
+                    return false
+                }
             }
             if stepStatus == COMPRESSION_STATUS_ERROR {
                 try? FileManager.default.removeItem(at: destination)
@@ -197,14 +212,6 @@ enum DataMaintenance {
 
     private static func producedAll(_ capacity: Int, remaining: Int) -> Bool {
         remaining == 0
-    }
-
-    private static func isValidLZFSEBytes(_ data: Data) -> Bool {
-        guard data.count >= 8 else { return false }
-        let header = data.prefix(4)
-        let validHeaders = [Data("bvx1".utf8), Data("bvx2".utf8), Data("bvxn".utf8)]
-        guard validHeaders.contains(header) else { return false }
-        return data.suffix(4) == Data("bvx$".utf8)
     }
 
     /// Compresses backups written before compression existed, keeping their
@@ -284,7 +291,7 @@ enum DataMaintenance {
         return database.replaceUnusableStore(with: expanded.path)
     }
 
-    private static func passesIntegrityCheck(_ url: URL) -> Bool {
+    static func passesIntegrityCheck(_ url: URL) -> Bool {
         guard let db = SQLiteReadOnly.open(url.path) else { return false }
         defer { sqlite3_close(db) }
         var stmt: OpaquePointer?
@@ -342,18 +349,36 @@ enum DataMaintenance {
         }
         let now = Int64(Date().timeIntervalSince1970)
         let key = "routine_backup_last"
-        let persisted = Int64(database.setting(key) ?? "0") ?? 0
         let dbKey = database.dbPath
-        let shouldRun: Bool = routineLock.withLock {
-            let last = max(persisted, lastRoutineAttempt[dbKey] ?? 0)
-            guard last == 0 || now - last >= 7 * 86400 else { return false }
-            lastRoutineAttempt[dbKey] = now
-            return true
+        let retryKey = dbKey + "|" + directory.path
+        let shouldRun = routineLock.withLock {
+            let last = Int64(database.setting(key) ?? "") ?? 0
+            guard last <= 0 || last > now || now - last >= 7 * 86400,
+                  now >= (retryAfter[retryKey] ?? 0) else { return false }
+            return runningBackups.insert(dbKey).inserted
         }
         guard shouldRun else { return }
-        // Only write a weekly backup if the store is writable and recorded the timestamp.
-        guard database.setSetting(key, "\(now)") else { return }
-        _ = createBackup(label: "weekly", database: database, backupDirectory: directory)
+        defer { routineLock.withLock { _ = runningBackups.remove(dbKey) } }
+        // Probe writability before creating a snapshot. On failure leave
+        // the last successful date unchanged and retry in five minutes.
+        guard database.setSetting("routine_backup_attempt", "\(now)"),
+              createBackup(label: "weekly", database: database, backupDirectory: directory) != nil,
+              database.inTransaction({
+                  database.setSetting(key, "\(Int64(Date().timeIntervalSince1970))")
+                      && database.setSetting("routine_backup_failed", nil)
+              }) else {
+            _ = database.setSetting("routine_backup_failed", "1")
+            let failedAt = Int64(Date().timeIntervalSince1970)
+            routineLock.withLock { retryAfter[retryKey] = failedAt + 300 }
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.routineBackupStatusDidChangeNotification, object: nil)
+            }
+            return
+        }
+        routineLock.withLock { retryAfter[retryKey] = nil }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.routineBackupStatusDidChangeNotification, object: nil)
+        }
     }
 
     static func availableBackups(in directory: URL = DataMaintenance.directory) -> [URL] {
@@ -408,9 +433,11 @@ enum DataMaintenance {
     /// files copied into the directory) must not show up in the backup list or
     /// be considered for rotation.
     static func isSQLiteFile(_ url: URL) -> Bool {
-        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return false }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
         let magic = Data("SQLite format 3\u{0}".utf8)
-        return data.count >= magic.count && data.prefix(magic.count) == magic
+        guard let header = try? handle.read(upToCount: magic.count) else { return false }
+        return header == magic
     }
 
     /// A compressed backup (LZFSE block magic "bvx1/2/n" + "bvx$" footer) or a legacy SQLite one.
@@ -499,7 +526,7 @@ enum DataMaintenance {
             switch self {
             case .noLocalSources: return "Claude and Codex are both using remote sources"
             case .backupFailed: return "Could not create the pre-maintenance backup"
-            case .resetFailed(let backup): return "Rebuild failed; original data retained. Backup: \(backup)"
+            case .resetFailed(let backup): return "Rebuild incomplete. Check logs for missing or truncated records. Original data retained. Backup: \(backup)"
             }
         }
     }

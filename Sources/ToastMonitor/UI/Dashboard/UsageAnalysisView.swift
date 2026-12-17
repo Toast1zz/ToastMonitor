@@ -665,7 +665,7 @@ struct UsageAnalysisView: View {
     // MARK: - Aggregate table
 
     private var aggTable: some View {
-        let rows = sortedAggregates(analysis?.aggregates ?? [])
+        let rows = Self.sortedAggregates(analysis?.aggregates ?? [], by: sort)
         return Group {
             if rows.isEmpty {
                 Text("No data")
@@ -685,17 +685,31 @@ struct UsageAnalysisView: View {
     private static let detailsHeaderHeight: CGFloat = 26
     private static let detailsRowHeight: CGFloat = 38
 
-    private func sortedAggregates(_ rows: [AggregateRow]) -> [AggregateRow] {
+    /// Strict weak ordering with deterministic tie-breaking by name; missing
+    /// `cacheRate` values always sort last regardless of direction.
+    nonisolated static func sortedAggregates(_ rows: [AggregateRow], by sort: TableSort?) -> [AggregateRow] {
         guard let sort else { return rows }
         return rows.sorted { a, b in
-            let cmp: Bool
             switch sort.column {
-            case .tokens: cmp = a.tokens < b.tokens
-            case .calls: cmp = a.calls < b.calls
-            case .cost: cmp = a.cost < b.cost
-            case .cache: cmp = (a.cacheRate ?? -1) < (b.cacheRate ?? -1)
+            case .tokens:
+                if a.tokens != b.tokens { return sort.ascending ? a.tokens < b.tokens : a.tokens > b.tokens }
+            case .calls:
+                if a.calls != b.calls { return sort.ascending ? a.calls < b.calls : a.calls > b.calls }
+            case .cost:
+                if a.cost != b.cost { return sort.ascending ? a.cost < b.cost : a.cost > b.cost }
+            case .cache:
+                switch (a.cacheRate, b.cacheRate) {
+                case let (x?, y?) where x != y:
+                    return sort.ascending ? x < y : x > y
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                default:
+                    break
+                }
             }
-            return sort.ascending ? cmp : !cmp
+            return a.name < b.name
         }
     }
 

@@ -25,7 +25,7 @@ final class ModelNameTests: XCTestCase {
         ("deepseek/deepseek-v4-flash-0731", "DeepSeek V4 Flash 0731"),
         ("deepseek-v4-flash-vision-exp", "DeepSeek V4 Flash Vision Exp"),
         ("deepseek-v4-pro", "DeepSeek V4 Pro"),
-        ("deepseek-flash", "DeepSeek Flash"),
+        ("deepseek-flash", "DeepSeek V4.1 Flash"),
         ("glm-5.3-flash", "GLM 5.3 Flash"),
         ("z-ai/glm-5.3-flash", "GLM 5.3 Flash"),
         ("zai-org/GLM-5.3", "GLM 5.3"),
@@ -51,6 +51,18 @@ final class ModelNameTests: XCTestCase {
 
     func testDifferentSpellingsOfOneModelShareADisplayName() {
         XCTAssertEqual(ModelName.display("deepseek-v4-flash"), ModelName.display("deepseek/deepseek-v4-flash"))
+        for alias in [
+            "deepseek-flash",
+            "deepseek/deepseek-flash",
+            "deepseek_flash",
+            "deepseek flash",
+            "deepseek-v4.1-flash",
+            "deepseek-v4-1-flash",
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek-flash-thinking",
+        ] {
+            XCTAssertEqual(ModelName.display(alias), "DeepSeek V4.1 Flash", "alias: \(alias)")
+        }
         XCTAssertEqual(ModelName.display("glm-5.3-flash"), ModelName.display("z-ai/glm-5.3-flash"))
         XCTAssertEqual(ModelName.display("mimo-v2.5"), ModelName.display("xiaomi/mimo-v2.5"))
     }

@@ -148,7 +148,7 @@ final class CollectorEngineTests: XCTestCase {
                                                        cost: 2, eventID: "claude:gone:m")]))
         XCTAssertEqual(database.turnCount(), 2)
         XCTAssertTrue(database.resetLocalUsage(claudePaths: [log], codexPaths: []))
-        XCTAssertEqual(database.turnCount(), 1, "the session with a log waits for the scan")
+        XCTAssertEqual(database.turnCount(), 2, "replay never exposes a gap between deletion and import")
         XCTAssertTrue(scan())
         XCTAssertEqual(database.turnCount(), 2)
         XCTAssertEqual(database.totals(from: 0, to: .max, tool: .claude).input, 10)

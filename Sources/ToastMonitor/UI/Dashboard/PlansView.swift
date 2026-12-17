@@ -263,7 +263,7 @@ struct PlansView: View {
             title: title,
             planName: planLabel,
             symbol: ToolKind.codex.symbol,
-            color: ToolKind.codex.color,
+            color: TMDesign.openAI,
             accountKey: "codex",
             isLoading: codexQuota.enabled && cx.lastSync <= 0 && cx.error == nil,
             error: cx.error,

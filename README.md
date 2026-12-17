@@ -4,7 +4,7 @@
 [![Swift](https://img.shields.io/badge/Swift-5.10-orange)](Package.swift)
 [![License: MIT](https://img.shields.io/github/license/Toast1zz/ToastMonitor)](LICENSE)
 
-A native macOS menu-bar monitor for AI coding usage. It reads the local logs of **Claude Code, Codex, OpenCode, Hermes, Oh My Pi and DeepSeek Harness**, checks your subscription quotas and prepaid balances, and keeps today's token total in the menu bar. SwiftUI and the system SQLite, no third-party dependencies.
+A native macOS menu-bar monitor for AI coding usage. It reads the local logs of **Claude Code, Codex, OpenCode, Hermes, Oh My Pi, DeepSeek Harness and Antigravity**, checks your subscription quotas and prepaid balances, and keeps today's token total in the menu bar. SwiftUI and the system SQLite, no third-party dependencies.
 
 <p align="center">
   <img src="docs/images/popover.png" width="800" alt="ToastMonitor menu-bar panel in light and dark appearance: usage card with period switch, quota bars, balances and activity heatmap">
@@ -19,7 +19,7 @@ A native macOS menu-bar monitor for AI coding usage. It reads the local logs of 
 **The panel** separates what you used from what you have left:
 
 - **Usage** — pick Today, 7 Days, 30 Days or All Time. You get the token total, what you actually spent, what the same calls would cost at API list prices, and the share of each tool. The period switch sits inside this card because it changes only these numbers.
-- **Quota** — one bar per subscription window (Claude 5h and weekly, OpenCode Go, Codex, Command Code, Grok) with its reset countdown. The darker part of each track shows how much of the window's time has passed, so a bar that runs past it means you are using the quota faster than time.
+- **Quota** — one bar per subscription window (Claude 5h and weekly, OpenCode Go, Codex, Command Code, Grok, Antigravity) with its reset countdown. The darker part of each track shows how much of the window's time has passed, so a bar that runs past it means you are using the quota faster than time.
 - **Balance** — OpenRouter and DeepSeek prepaid credit, one short line each. An account gets its own highlighted line only when it will run out within about a week at your recent pace, is empty, or cannot be read.
 - **Activity** — the last 24 weeks as a heatmap, or the last 60 days as a trend line.
 
@@ -53,10 +53,15 @@ When an account cannot refresh, a small question mark appears next to it; click 
 | Hermes | `~/.hermes/state.db` | VPS feed |
 | Oh My Pi | `~/.omp/agent/sessions/**/*.jsonl` | — |
 | DeepSeek Harness | `$DSH_HOME` (default `~/.dsh`) session logs and projection cache | — |
+| Antigravity | Local conversation databases | Optional SSH mirror |
 | OpenRouter | Cloud API (key and credit snapshots) | — |
 | DeepSeek account | Platform balance and account-wide billing, or balance only with an API key | — |
 
-Remote feeds are contacted only at addresses you add yourself in `Settings → Sources`; nothing is preconfigured. Local and remote sources can be turned off independently.
+Under **Settings → Sources**, choose Local or Remote separately for Claude Code, Codex, OpenCode and Hermes. Saving an empty feed URL switches all four to Local. No feed address is preconfigured.
+
+Antigravity can also pull a copy of another computer’s conversation databases over SSH. Clearing the host stops future pulls and retains the private local mirror and recorded history. Only confirm “Same Google account” for a device using this account. Confirmation applies from that moment and resets when you switch devices. After upgrading from a version with an unscoped confirmation, confirm the device again.
+
+Quota percentages and reset times come from the service. Token limits marked ≈ are estimates. A Codex weekly projection below 10% usage is especially sensitive to rounding. When a model mix cannot be priced, expand the bar to see recorded usage.
 
 **Claude usage outside this Mac.** Cowork, claude.ai chat and Claude Code on other machines leave no local transcript. ToastMonitor estimates their tokens from how far the shared Claude quota rises beyond what this Mac's own usage explains, and shows the result as the "Cowork & web" row. It is included in the headline token count, the menu bar and the Overview. Calls, cost, Analysis and Sessions count recorded usage only. It is an estimate and likely a lower bound: the quota is only sampled while the panel or dashboard is open.
 
@@ -65,10 +70,11 @@ Remote feeds are contacted only at addresses you add yourself in `Settings → S
 All quotas are built in; no opencode-quota install is needed.
 
 - **Claude** (opt-in, off by default) — 5h, weekly and weekly-Opus windows from `api.anthropic.com/api/oauth/usage`, using the login Claude Code already saved on this Mac. Nothing to paste. The login is read from `~/.claude/.credentials.json` and the `Claude Code-credentials` Keychain item without ever prompting, and ToastMonitor never changes that item. When the login has expired, ToastMonitor starts `claude` once in the background to refresh it, unless macOS has quarantined that `claude` binary (for example right after a Homebrew update); then it asks you to run `claude` in Terminal instead of triggering a Gatekeeper dialog.
-- **Grok** (opt-in) — off on a fresh install; an existing database keeps it on. The weekly pool your Grok plan shares across Grok Chat, Imagine, Build / CLI and Grok Bot, read with the token `grok login` stores in `~/.grok/auth.json` (never copied). Turn it on under `Settings → Accounts`. When the saved token has expired, ToastMonitor may run `grok models` once to renew it. The API still reports some X Subscription plans as "SuperGrok"; add the plan in `Settings → Sources → Subscriptions` to show its real name.
+- **Grok** (opt-in) — off on a fresh install; an existing database keeps it on. The weekly pool your Grok plan shares across Grok Chat, Imagine, Build / CLI and Grok Bot, read with the token `grok login` stores in `~/.grok/auth.json` (never copied). Turn it on under `Settings → Accounts`. When the saved token has expired, ToastMonitor may run `grok models` once to renew it. The API still reports some X Subscription plans as "SuperGrok"; add the plan in `Settings → Accounts → Subscriptions` to show its real name.
 - **OpenCode Go** — rolling, weekly and monthly usage from your OpenCode workspace. Paste the workspace and cookie in `Settings → Accounts`, or use `--provision-go`.
 - **Codex** (opt-in) — off on a fresh install; an existing database keeps it on. The ChatGPT plan's usage, read with the login Codex keeps in `~/.codex/auth.json` (never copied). Turn it on under `Settings → Accounts`.
 - **Command Code** (experimental) — paste your Studio session cookie in `Settings → Accounts`; it is kept only in the Keychain. The billing endpoint is not a public API and may change.
+- **Antigravity** (on by default) — model quota pools read from the local Antigravity / Gemini app on this Mac. Turn it off under `Settings → Accounts`, or add your Google subscription under `Settings → Accounts → Subscriptions` to show its plan name.
 - **OpenRouter** — key and credit snapshots every 60 seconds while the panel is open, every 5 minutes otherwise. The key lives only in the Keychain.
 - **DeepSeek** — balance, plus account-wide spend for Platform logins, including other devices ([connect guide](docs/connect-deepseek.md)).
 
@@ -96,7 +102,7 @@ Each release ships an arm64 and a universal zip plus a signed, architecture-awar
 ```bash
 git tag vX.Y.Z
 ./scripts/package-release.sh
-gh release create vX.Y.Z dist/release/*.zip --title "ToastMonitor vX.Y.Z" --notes-file docs/release-vX.Y.Z.md
+gh release create vX.Y.Z dist/release/ToastMonitor-X.Y.Z-*.zip --title "ToastMonitor vX.Y.Z" --notes-file docs/release-vX.Y.Z.md
 ./scripts/sign-update-manifest.sh X.Y.Z \
   dist/release/ToastMonitor-X.Y.Z-arm64.zip \
   dist/release/ToastMonitor-X.Y.Z-universal.zip
@@ -124,7 +130,7 @@ Development and screenshots:
 - `--show-panel`, `--show-dashboard` and `--show-settings [pane]` open the real windows without starting collectors or reading the Keychain; `--appearance light|dark` picks the look.
 - `--demo` fills them with made-up usage, quotas and balances. It requires `TM_DATABASE_PATH` pointing at a throwaway database, so it can never touch your real data. The README screenshots are made this way.
 - `--render-popover`, `--render-dashboard` and `--render-settings` write offscreen PNGs; native controls are not drawn there.
-- `--verify-status-toggle` and `--verify-quota-badge` are CI self-checks.
+- `--verify-status-toggle` and `--verify-quota-badge` are local UI self-checks (not run by CI).
 
 ## How it works
 
@@ -135,10 +141,10 @@ Development and screenshots:
 
 ## Privacy and security
 
-- Logs, usage, project paths and session metadata stay in the local database. Quota services and remote feeds are contacted only after you turn them on. Codex and Grok quota reads are off on a fresh install; an existing database keeps them on.
+- Logs, usage, project paths and session metadata stay in the local database. Local Antigravity quota polling defaults to on. Claude, Codex and Grok quota reads default to off on fresh installs. Older databases can retain enabled Codex and Grok preferences. Remote usage collection requires configuration.
 - Credentials live in the macOS Keychain, never in URLs, plists or logs. No analytics or ad SDKs.
 - Update checks run once at launch (`Settings → Updates` can turn that off). An update is downloaded only after you confirm, and the signature, version and SHA-256 are checked before anything is installed.
-- `Settings → Data` exports, backs up, restores and rebuilds the database. A rebuild makes a protected backup first, re-reads the logs still on this Mac, and keeps history whose log is gone.
+- `Settings → Data` exports, backs up, restores and rebuilds the database. A rebuild backs up first and replaces matching events in a single transaction. Missing history is preserved. Use managed backups for recovery. The portable database export excludes source settings and cursors, but contains private session titles, projects and subscriptions.
 
 ## Known limitations
 

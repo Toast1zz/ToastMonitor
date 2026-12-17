@@ -91,7 +91,12 @@ final class StagedParserStateStore: ParserStateStore {
 
     var cacheScopeID: UInt64 { database.cacheScopeID }
 
-    init(database: Database, sourcePaths: [String]) {
+    private let replay: Bool
+    private let originalScope: UInt64
+
+    init(database: Database, sourcePaths: [String], replay: Bool = false) {
+        self.replay = replay
+        originalScope = database.cacheScopeID
         self.database = database
         // `sourcePaths` is the candidate list. Snapshotting every file made
         // one unrelated mtime change reject the whole source, including files
@@ -120,10 +125,10 @@ final class StagedParserStateStore: ParserStateStore {
         if let update = scanUpdates[source] {
             return (update.size, update.mtime, update.identity, update.context)
         }
-        if let original = originalScanStates[source] { return original }
+        if let original = originalScanStates[source] { return replay ? (0, 0, 0, nil) : original }
         let original = database.scanState(source)
         originalScanStates[source] = original
-        return original
+        return replay ? (0, 0, 0, nil) : original
     }
 
     @discardableResult
@@ -182,7 +187,7 @@ final class StagedParserStateStore: ParserStateStore {
 
     /// Runs inside `Database.inTransaction`, before prepared row inserts.
     func validateForCommit() -> Bool {
-        guard preparationIsConsistent, problem == nil else { return false }
+        guard database.cacheScopeID == originalScope, preparationIsConsistent, problem == nil else { return false }
         for (key, original) in originalSettings {
             guard database.setting(key) == original.value else { return false }
         }

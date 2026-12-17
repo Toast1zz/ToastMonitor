@@ -145,7 +145,7 @@ struct DeepSeekConnectionView: View {
             if let error = client.connectionError ?? webError {
                 Text(error).font(TMType.regular(TMType.caption)).foregroundStyle(TMDesign.danger)
             }
-            if browserConnected, client.state.kind != nil, !client.connecting {
+            if browserConnected, client.state.kind != nil, !client.connecting, client.connectionError == nil {
                 Text("Connected. Allow JavaScript from Apple Events can be turned off. An API key does not need it.")
                     .font(TMType.regular(TMType.caption)).foregroundStyle(.secondary)
             }
@@ -167,7 +167,7 @@ struct DeepSeekConnectionView: View {
                     Text(importing ? "Reading DeepSeek session..." : "Verifying account...").font(TMType.regular(TMType.caption))
                 }
                 Spacer()
-                if browserConnected, client.state.kind != nil, !client.connecting {
+                if browserConnected, client.state.kind != nil, !client.connecting, client.connectionError == nil {
                     Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
                 }
                 Button("Cancel") { secret = ""; dismiss() }
@@ -192,7 +192,10 @@ struct DeepSeekConnectionView: View {
             client.clearConnectionError()
         }
         .onChange(of: client.connecting) { connecting in
-            if !connecting, client.connectionError == nil, client.state.kind != nil {
+            guard !connecting else { return }
+            if client.connectionError != nil {
+                browserConnected = false
+            } else if client.state.kind != nil {
                 secret = ""
                 if !browserConnected { dismiss() }
             }

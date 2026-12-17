@@ -437,7 +437,7 @@ enum PerfCollector {
         guard let st = FileScanner.fileStat(path) else { return }
         let prevCursor = database.perfCursor(path)
         let next = prevCursor?.size ?? 0
-        let signature = "\(ObjectIdentifier(database))|\(st.size):\(st.mtime):\(st.identity)|\(wal?.size ?? -1):\(wal?.mtime ?? -1)|c=\(next)"
+        let signature = "\(ObjectIdentifier(database)):\(database.cacheScopeID)|\(st.size):\(st.mtime):\(st.identity)|\(wal?.size ?? -1):\(wal?.mtime ?? -1)|c=\(next)"
         guard antigravitySignatures.get(path) != signature else { return }
         guard let rows = AntigravityParser.readGenerations(path: path, after: next - 1) else { return }
         let cascade = AntigravityParser.cascadeID(path)
@@ -456,7 +456,7 @@ enum PerfCollector {
         }
         if saved {
             let finalNext = database.perfCursor(path)?.size ?? next
-            let finalSig = "\(ObjectIdentifier(database))|\(st.size):\(st.mtime):\(st.identity)|\(wal?.size ?? -1):\(wal?.mtime ?? -1)|c=\(finalNext)"
+            let finalSig = "\(ObjectIdentifier(database)):\(database.cacheScopeID)|\(st.size):\(st.mtime):\(st.identity)|\(wal?.size ?? -1):\(wal?.mtime ?? -1)|c=\(finalNext)"
             antigravitySignatures.set(path, finalSig)
         }
     }
@@ -483,22 +483,29 @@ enum PerfCollector {
 
     // MARK: - OpenCode
 
+    static let openCodePendingMaxAgeMs: Int64 = 3_600_000
+    static let openCodePendingMaxCount = 256
+
     /// One row per finished single-step assistant message updated since the
     /// last run. Multi-step messages are skipped: their parts interleave tool
     /// execution with generation.
-    static func scanOpenCode(database: Database, path: String = OpenCodeParser.dbPath) {
+    static func scanOpenCode(database: Database, path: String = OpenCodeParser.dbPath,
+                             nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
         guard let st = FileScanner.fileStat(path) else { return }
         let wal = FileScanner.fileStat(path + "-wal")
         let prevCursor = database.perfCursor(path)
-        let watermark = prevCursor?.size ?? -1
-        let sig = "\(ObjectIdentifier(database))|\(st.size):\(st.mtime):\(st.identity)|\(wal?.size ?? -1):\(wal?.mtime ?? -1)|c=\(watermark)"
+        let pendingKey = "opencode_perf_pending_" + EventIdentity.digest([path])
+        let pending = database.setting(pendingKey) ?? "[]"
+        let watermark = prevCursor?.identity == st.identity ? (prevCursor?.size ?? -1) : -1
+        let sig = "\(ObjectIdentifier(database)):\(database.cacheScopeID)|\(st.size):\(st.mtime):\(st.identity)|\(wal?.size ?? -1):\(wal?.mtime ?? -1)|c=\(watermark)"
         guard openCodeSignatures.get(path) != sig else { return }
         guard let src = SQLiteReadOnly.open(path) else { return }
         defer { sqlite3_close(src) }
         let sql = """
         WITH m AS (
           SELECT id, time_updated, data FROM message
-          WHERE time_updated > ? AND json_extract(data, '$.role') = 'assistant'
+          WHERE (time_updated >= ? OR id IN (SELECT value FROM json_each(?)))
+            AND json_extract(data, '$.role') = 'assistant'
             AND json_extract(data, '$.time.completed') IS NOT NULL
         )
         SELECT m.id, m.time_updated, json_extract(m.data, '$.modelID'),
@@ -520,6 +527,8 @@ enum PerfCollector {
         guard sqlite3_prepare_v2(src, sql, -1, &stmt, nil) == SQLITE_OK else { return }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int64(stmt, 1, watermark)
+        sqlite3_bind_text(stmt, 2, (pending as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        var incomplete: [(time: Int64, id: String)] = []
         func int(_ i: Int32) -> Int64? {
             sqlite3_column_type(stmt, i) == SQLITE_NULL ? nil : sqlite3_column_int64(stmt, i)
         }
@@ -527,7 +536,8 @@ enum PerfCollector {
         var high = watermark
         var stepRC = sqlite3_step(stmt)
         while stepRC == SQLITE_ROW {
-            high = max(high, sqlite3_column_int64(stmt, 1))
+            let updatedAt = sqlite3_column_int64(stmt, 1)
+            high = max(high, updatedAt)
             if int(6) == 1, let first = int(7), let key = SQLiteText.column(stmt, 0) {
                 // A tool call's execution starts once its arguments finished
                 // streaming; `completed` would include the tool's run time.
@@ -539,22 +549,38 @@ enum PerfCollector {
                                           key: key,
                                           model: model, requestMs: int(3), firstTokenMs: first,
                                           lastMs: last, outputTokens: clampedOut))
+            } else if (int(6) ?? 0) < 2, let id = SQLiteText.column(stmt, 0) {
+                // Parts can be committed independently after the message; evict
+                // once older than openCodePendingMaxAgeMs so permanently
+                // text-less messages never accumulate unboundedly.
+                let msgTime = int(4) ?? updatedAt
+                if nowMs - msgTime < openCodePendingMaxAgeMs {
+                    incomplete.append((time: msgTime, id: id))
+                }
             }
             stepRC = sqlite3_step(stmt)
         }
         guard stepRC == SQLITE_DONE else { return }
-        guard high > watermark || !samples.isEmpty else {
+        let boundedIncomplete = incomplete
+            .sorted { $0.time != $1.time ? $0.time > $1.time : $0.id < $1.id }
+            .prefix(openCodePendingMaxCount)
+            .map(\.id)
+            .sorted()
+        guard let data = try? JSONEncoder().encode(boundedIncomplete) else { return }
+        let nextPending = String(decoding: data, as: UTF8.self)
+        guard high > watermark || !samples.isEmpty || pending != nextPending else {
             openCodeSignatures.set(path, sig)
             return
         }
         let saved = database.inTransaction {
             guard sameCursor(database.perfCursor(path), prevCursor) else { return false }
             return database.upsertPerfSamples(samples)
-                && database.setPerfCursor(path, size: max(high, 0), identity: 0)
+                && database.setSetting(pendingKey, boundedIncomplete.isEmpty ? nil : nextPending)
+                && database.setPerfCursor(path, size: max(high, 0), identity: st.identity)
         }
         if saved {
             let finalCursor = max(high, 0)
-            let finalSig = "\(ObjectIdentifier(database))|\(st.size):\(st.mtime):\(st.identity)|\(wal?.size ?? -1):\(wal?.mtime ?? -1)|c=\(finalCursor)"
+            let finalSig = "\(ObjectIdentifier(database)):\(database.cacheScopeID)|\(st.size):\(st.mtime):\(st.identity)|\(wal?.size ?? -1):\(wal?.mtime ?? -1)|c=\(finalCursor)"
             openCodeSignatures.set(path, finalSig)
         }
     }

@@ -179,9 +179,7 @@ final class ClaudeQuotaClient: ObservableObject {
             } else {
                 nextAllowedRefresh = 0
                 state.retryAt = 0
-                DispatchQueue.global(qos: .utility).async {
-                    _ = Database.shared.setSetting(Self.backoffUntilSettingKey, nil)
-                }
+                persistSetting(Self.backoffUntilSettingKey, nil)
             }
         }
         loadCache()
@@ -191,18 +189,20 @@ final class ClaudeQuotaClient: ObservableObject {
 
     nonisolated static let enabledSettingKey = "claude_quota_enabled"
 
+    let preferenceWriter = QuotaPreferenceWriter()
+
     func setEnabled(_ on: Bool) {
         loadPersistedStateIfNeeded()
-        guard on != enabled else { return }
-        if persistsState {
-            DispatchQueue.global(qos: .utility).async {
-                _ = Database.shared.setSetting(Self.enabledSettingKey, on ? "1" : nil)
-            }
+        guard persistsState else { applyEnabled(on); return }
+        guard on != enabled || preferenceWriter.saving || preferenceWriter.error != nil else { return }
+        if !on { applyEnabled(false) }
+        preferenceWriter.save(key: Self.enabledSettingKey, on: on) { [weak self] saved in
+            if saved && on { self?.applyEnabled(true) }
         }
-        applyEnabled(on)
     }
 
     func reloadFromDatabase() {
+        preferenceWriter.invalidate()
         guard persistsState, !isDemo else { return }
         refreshGeneration &+= 1
         inFlight = false
@@ -949,19 +949,26 @@ final class ClaudeQuotaClient: ObservableObject {
     nonisolated private static let backoffUntilSettingKey = "claude_quota_backoff_until_ts"
     nonisolated private static let cacheSettingKey = "claude_quota_cache_v1"
 
+    private func persistSetting(_ key: String, _ value: String?, database: Database = .shared) {
+        let scope = database.cacheScopeID
+        SettingsWriteQueue.shared.async {
+            _ = database.inTransaction {
+                database.cacheScopeID == scope && database.setSetting(key, value)
+            }
+        }
+    }
+
     private func persistLastAttempt(_ t: TimeInterval) {
         lastAttemptAt = t
         guard persistsState else { return }
-        let v = String(t)
-        DispatchQueue.global(qos: .utility).async { _ = Database.shared.setSetting(Self.lastAttemptSettingKey, v) }
+        persistSetting(Self.lastAttemptSettingKey, String(t))
     }
 
     private func persistBackoffUntil(_ t: TimeInterval) {
         nextAllowedRefresh = t
         state.retryAt = t
         guard persistsState else { return }
-        let v = t > 0 ? String(t) : nil
-        DispatchQueue.global(qos: .utility).async { _ = Database.shared.setSetting(Self.backoffUntilSettingKey, v) }
+        persistSetting(Self.backoffUntilSettingKey, t > 0 ? String(t) : nil)
     }
 
     private struct CacheBlob: Codable {
@@ -980,7 +987,7 @@ final class ClaudeQuotaClient: ObservableObject {
                              sevenDay: state.sevenDay, sevenDayOpus: state.sevenDayOpus,
                              lastSync: state.lastSync)
         guard let data = try? JSONEncoder().encode(blob), let json = String(data: data, encoding: .utf8) else { return }
-        DispatchQueue.global(qos: .utility).async { _ = Database.shared.setSetting(Self.cacheSettingKey, json) }
+        persistSetting(Self.cacheSettingKey, json)
     }
 
     private func loadCache() {

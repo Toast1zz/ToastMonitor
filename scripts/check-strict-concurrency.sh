@@ -16,11 +16,16 @@ LOG="$(mktemp)"
 trap 'rm -f "$LOG"; if [[ -n "$OWNED_SCRATCH" ]]; then rm -rf "$OWNED_SCRATCH"; fi' EXIT
 swift build -c debug --package-path "$ROOT" --scratch-path "$SCRATCH" \
     -Xswiftc -strict-concurrency=complete > "$LOG" 2>&1 || { tail -30 "$LOG"; exit 1; }
-# The compiler colors its diagnostics even when the output is a file.
-WARNINGS="$(sed $'s/\x1b\\[[0-9;]*m//g' "$LOG" | { grep -E '^/.*: warning: ' || true; } | sed "s|^$ROOT/||" | sort -u)"
+# The compiler colors its diagnostics and may emit OSC 8 hyperlinks even when
+# writing to a file. Separate #DeprecatedDeclaration (legacy Keychain APIs)
+# from concurrency and other compiler warnings so removing deprecated APIs
+# cannot create headroom for new data-race warnings to slip past baseline 0.
+ALL_WARNINGS="$(sed -E $'s/\x1b\\[[0-9;]*m//g; s/\x1b\\][^\x07\x1b]*(\x07|\x1b\\\\)//g; s/\r$//' "$LOG" | { grep -E '^/.*: warning: ' || true; } | sed "s|^$ROOT/||" | sort -u)"
+DEPRECATED_COUNT="$(printf '%s\n' "$ALL_WARNINGS" | { grep -F -c '[#DeprecatedDeclaration]' || true; })"
+WARNINGS="$(printf '%s\n' "$ALL_WARNINGS" | { grep -F -v '[#DeprecatedDeclaration]' || true; })"
 COUNT="$(printf '%s\n' "$WARNINGS" | grep -c . || true)"
 BASELINE="$(tr -d '[:space:]' < "$BASELINE_FILE")"
-echo "strict concurrency warnings: $COUNT (baseline $BASELINE)"
+echo "strict concurrency warnings: $COUNT (baseline $BASELINE; $DEPRECATED_COUNT deprecated-API warnings excluded)"
 if (( COUNT > BASELINE )); then
     printf '%s\n' "$WARNINGS"
     echo "error: $COUNT warnings is above the baseline of $BASELINE" >&2

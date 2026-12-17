@@ -10,7 +10,7 @@ final class DatabaseExportTests: XCTestCase {
         directory = NSTemporaryDirectory() + "tm-export-\(UUID().uuidString)"
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         database = Database.testInstance(path: directory + "/live.db")
-        XCTAssertTrue(database.setSetting("ordinary-setting", "retained"))
+        XCTAssertTrue(database.setSetting("usage_period_mode", "retained"))
     }
 
     override func tearDown() {
@@ -20,8 +20,12 @@ final class DatabaseExportTests: XCTestCase {
     }
 
     func testExportRemovesLegacySecretsButPreservesLiveRecoveryCopies() throws {
-        let keys = ["or_keys", "openrouter_key", "go_auth_cookie", "go_workspace_id"]
+        let keys = ["or_keys", "openrouter_key", "go_auth_cookie", "go_workspace_id", "antigravity_remote_host", "hm_d|route", "unknown-secret"]
         for key in keys { XCTAssertTrue(database.setSetting(key, "fake-secret-\(key)-only-test")) }
+        XCTAssertTrue(database.setScanState("/private/hostpath", size: 0, mtime: 0, identity: 0))
+        XCTAssertTrue(database.insertTurns([TurnRecord(tool: .hermes, sessionID: "s", project: nil, model: "m",
+            ts: 1000, inputTokens: 5, outputTokens: 0, cacheRead: 0, cacheWrite: 0, cost: 0,
+            eventID: "hermes-local:hm_d|s|m||private-route")]))
         let target = directory + "/export.db"
         XCTAssertTrue(DataMaintenance.exportDatabase(to: target, database: database))
         let exported = Database.testInstance(path: target)
@@ -30,8 +34,11 @@ final class DatabaseExportTests: XCTestCase {
             XCTAssertNil(exported.setting(key))
             XCTAssertEqual(database.setting(key), "fake-secret-\(key)-only-test")
         }
-        XCTAssertEqual(exported.setting("ordinary-setting"), "retained")
+        XCTAssertEqual(exported.setting("usage_period_mode"), "retained")
         let bytes = try Data(contentsOf: URL(fileURLWithPath: target))
+        XCTAssertNil(bytes.range(of: Data("/private/hostpath".utf8)))
+        XCTAssertNil(bytes.range(of: Data("private-route".utf8)))
+        XCTAssertEqual(exported.turnCount(), 1)
         for key in keys { XCTAssertNil(bytes.range(of: Data("fake-secret-\(key)-only-test".utf8))) }
     }
 
@@ -49,12 +56,12 @@ final class DatabaseExportTests: XCTestCase {
     func testOrdinaryExportOverwritesOnlySelectedDestination() throws {
         let target = directory + "/ordinary-export.db"
         XCTAssertTrue(DataMaintenance.exportDatabase(to: target, database: database))
-        XCTAssertTrue(database.setSetting("ordinary-setting", "updated"))
+        XCTAssertTrue(database.setSetting("usage_period_mode", "updated"))
         XCTAssertTrue(DataMaintenance.exportDatabase(to: target, database: database))
         XCTAssertFalse(DataMaintenance.exportDatabase(to: database.dbPath, database: database))
         let exported = Database.testInstance(path: target)
         defer { exported.close() }
-        XCTAssertEqual(exported.setting("ordinary-setting"), "updated")
+        XCTAssertEqual(exported.setting("usage_period_mode"), "updated")
         let attributes = try FileManager.default.attributesOfItem(atPath: target)
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
     }

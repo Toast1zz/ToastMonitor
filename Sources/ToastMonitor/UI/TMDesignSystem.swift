@@ -118,10 +118,13 @@ enum TMDesign {
     /// Google / Gemini brand blue, lightened in dark mode.
     static let antigravity = brand(0x4285F4, dark: 0x8AB4F8)
 
+    /// ChatGPT quotas and GPT model rows share the same color in both appearances.
+    static let openAI = brand(0x10A37F, dark: 0x19C37D)
+
     private static let providerColors: [String: Color] = [
         "Anthropic": brand(0xD97757),
         "Google": antigravity,
-        "OpenAI": brand(0x10A37F, dark: 0x19C37D),
+        "OpenAI": openAI,
         "DeepSeek": brand(0x2F49D1, dark: 0x5B73F5),
         "Qwen": brand(0x615CED, dark: 0x8B87FF),
         "Z.ai": brand(0x3B5BDB, dark: 0x748FFC),

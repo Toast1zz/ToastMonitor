@@ -110,6 +110,7 @@ struct PopoverHomeView: View {
     /// Daily usage for a year. The popover loads its own: AppState fills its heatmap only while the dashboard is visible.
     @State private var heatmapData: [Int64: Int64] = [:]
     @State private var detectedTools: [ToolKind] = []
+    @State private var cycleGeneration = 0
     /// Per-reset-cycle token/cost breakdowns keyed by QuotaWindow.id.
     @State private var quotaCycles: [String: QuotaCycleEstimator.CycleSummary] = [:]
     /// At most one quota window row is expanded inline at a time.
@@ -310,7 +311,8 @@ struct PopoverHomeView: View {
                 reloadQuotaCycles()
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: CollectorEngine.didCollect)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: CollectorEngine.didCollect)) { note in
+            if let scan = note.object as? CollectorEngine.ScanReceipt, !scan.changed { return }
             if byTool.isEmpty && app.byToolAll.isEmpty {
                 loadDetectedTools()
             }
@@ -481,7 +483,7 @@ struct PopoverHomeView: View {
                         .foregroundStyle(TMDesign.quiet)
                         .lineLimit(2)
                     Button("Configure Sources…") {
-                        SettingsWindowController.shared.show(pane: .accounts)
+                        SettingsWindowController.shared.show(pane: .sources)
                         NotificationCenter.default.post(name: PanelController.hideNotification,
                                                         object: nil)
                     }
@@ -1039,7 +1041,9 @@ struct PopoverHomeView: View {
         }()
         return QuotaWindow(id: id, label: label, usedPercent: min(max(usedPercent, 0), 100),
                            resetIn: resetIn, elapsed: elapsed,
-                           cycle: id.isEmpty ? nil : quotaCycles[id])
+                           cycle: quotaCycles[id].flatMap {
+                               $0.windowEnd == reset && $0.windowEnd > nowSeconds && $0.usedPercent == usedPercent ? $0 : nil
+                           })
     }
 
     private var codexWindowShortLabel: String {
@@ -1105,7 +1109,7 @@ struct PopoverHomeView: View {
         let subtitleCritical = state.secondary.map { 100 - $0.usedPercent < 20 } ?? false
         let name = CodexPlanName.resolve(custom: codexCustomName, apiPlan: state.planType,
                                          subscription: sub)
-        return statusRow(name: name, status: status, tint: ToolKind.codex.color,
+        return statusRow(name: name, status: status, tint: TMDesign.openAI,
                          statusColor: .primary,
                          critical: remaining.map { $0 < 20 } ?? false,
                          resetSuffix: resetSuffix,
@@ -1394,6 +1398,9 @@ struct PopoverHomeView: View {
     }
 
     private func reloadQuotaCycles() {
+        cycleGeneration &+= 1
+        let generation = cycleGeneration
+        let codexSync = codexQuota.state.lastSync
         guard Database.shared.isReadableOpen else { return }
         let nowSeconds = Int64(now.timeIntervalSince1970)
         var specs: [CycleQuerySpec] = []
@@ -1460,13 +1467,16 @@ struct PopoverHomeView: View {
                     resetAt: spec.resetAt,
                     windowSeconds: spec.windowSeconds,
                     modelFilter: spec.modelFilter,
-                    now: nowSeconds
+                    now: spec.source == "codex" && codexSync > 0 ? codexSync : nowSeconds
                 )
+            }
+            if let weekly = next["codex:Weekly"] {
+                next["codex:Weekly"] = weekly.checkedAgainstShortWindow(next["codex:5h"])
             }
             let result = next
             DispatchQueue.main.async {
                 guard Database.shared.isReadableOpen else { return }
-                if self.quotaCycles != result {
+                if generation == self.cycleGeneration, self.quotaCycles != result {
                     self.quotaCycles = result
                 }
             }
@@ -1704,7 +1714,7 @@ private struct StatusRow: View {
                 VStack(alignment: .leading, spacing: 6) {
                     header
                     ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
-                        let expandable = !window.id.isEmpty && window.cycle != nil
+                        let expandable = window.canExpand
                         let expanded = expandable && expandedWindowID == window.id
                         QuotaWindowLine(
                             window: window,
@@ -1954,6 +1964,29 @@ struct QuotaWindow {
     /// Per-reset-cycle token/cost summary for inline metric & expandable drawer.
     var cycle: QuotaCycleEstimator.CycleSummary? = nil
 
+    var canExpand: Bool {
+        guard !id.isEmpty, let cycle else { return false }
+        return !cycle.modelCapacities.isEmpty || cycle.models.contains { $0.tokens > 0 }
+    }
+
+    func tokenText(showsRemaining: Bool) -> String? {
+        guard let cycle else { return nil }
+        if showsRemaining {
+            guard let left = cycle.estimatedRemainingTokens else { return nil }
+            return left == 0 ? "0 left" : "≈\(Format.compact(left)) left"
+        }
+        if let total = cycle.estimatedTotalTokens, total > 0 {
+            return "\(Format.compact(cycle.localTokens)) / ≈\(Format.compact(total))"
+        }
+        return cycle.localTokens > 0 ? "\(Format.compact(cycle.localTokens)) used" : nil
+    }
+
+    var roughProjectionNote: String? {
+        guard let cycle, cycle.isRoughProjection else { return nil }
+        let pct = Int(cycle.usedPercent.rounded())
+        return "Rough estimate from \(Format.compact(cycle.localTokens)) at \(pct)% used (not yet calibrated)."
+    }
+
     /// What a number or bar shows, 0…100, in the selected used or remaining mode.
     static func shownPercent(used: Double, showsRemaining: Bool) -> Double {
         showsRemaining ? 100 - used : used
@@ -1973,7 +2006,7 @@ struct QuotaWindow {
 /// The reset belongs to the window, so it sits with the window's name; the
 /// number sits at the end of the bar it measures, and the bar gets the full
 /// row width instead of being squeezed between columns.
-private struct QuotaWindowLine: View {
+struct QuotaWindowLine: View {
     let window: QuotaWindow
     let tint: Color
     var isExpanded: Bool = false
@@ -1993,27 +2026,6 @@ private struct QuotaWindowLine: View {
         .primary
     }
 
-    private var inlineTokenText: String? {
-        guard let cycle = window.cycle else { return nil }
-        if showsRemaining {
-            if let rem = cycle.estimatedRemainingTokens, rem > 0 {
-                return "\(Format.compact(rem)) left"
-            }
-            if cycle.localTokens > 0 {
-                return "\(Format.compact(cycle.localTokens)) used"
-            }
-            return nil
-        } else {
-            if let total = cycle.estimatedTotalTokens, total > 0 {
-                return "\(Format.compact(cycle.localTokens)) / \(Format.compact(total))"
-            }
-            if cycle.localTokens > 0 {
-                return Format.compact(cycle.localTokens)
-            }
-            return nil
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 4) {
@@ -2030,7 +2042,7 @@ private struct QuotaWindowLine: View {
                             .foregroundStyle(TMDesign.quiet)
                     }
                     Spacer(minLength: 6)
-                    if let inlineTokenText {
+                    if let inlineTokenText = window.tokenText(showsRemaining: showsRemaining) {
                         Text(inlineTokenText)
                             .font(TMType.number(TMType.caption))
                             .foregroundStyle(TMDesign.quiet)
@@ -2051,7 +2063,7 @@ private struct QuotaWindowLine: View {
             .onTapGesture { onToggle?() }
 
             if isExpanded, let cycle = window.cycle {
-                QuotaCycleDrawer(cycle: cycle, showsRemaining: showsRemaining)
+                QuotaCycleDrawer(cycle: cycle, roughNote: window.roughProjectionNote)
                     .padding(.top, 2)
                     .transition(.opacity)
             }
@@ -2070,35 +2082,27 @@ private struct QuotaWindowLine: View {
     }
 }
 
-/// Shown below a clicked quota bar: how many tokens the rest of the quota
-/// buys on each model in this pool. No per-model total: it would add the
-/// same tokens already used (by every model) to each row.
+/// Show estimated remaining tokens by model when possible. Otherwise
+/// show the usage actually recorded for each model in this window.
 private struct QuotaCycleDrawer: View {
     let cycle: QuotaCycleEstimator.CycleSummary
-    let showsRemaining: Bool
+    var roughNote: String? = nil
+    private var showsUsage: Bool { cycle.modelCapacities.isEmpty }
 
-    private var rows: [(name: String, color: Color, remaining: Int64)] {
-        let caps = cycle.modelCapacities
-        let providers = Dictionary(uniqueKeysWithValues: caps.map { ($0.displayName, $0.provider) })
-        let colors = TMDesign.modelColors(for: caps.map(\.displayName), providersByDisplayName: providers)
-        return caps.map { cap in
-            (name: cap.displayName,
-             color: colors[cap.displayName] ?? TMDesign.accent,
-             remaining: cap.remainingTokens)
-        }
+    private var rows: [(name: String, color: Color, value: Int64)] {
+        let entries: [(String, String, Int64)] = showsUsage
+            ? cycle.models.filter { $0.tokens > 0 }.map { ($0.displayName, $0.provider, $0.tokens) }
+            : cycle.modelCapacities.map { ($0.displayName, $0.provider, $0.remainingTokens) }
+        let providers = Dictionary(uniqueKeysWithValues: entries.map { ($0.0, $0.1) })
+        let colors = TMDesign.modelColors(for: entries.map { $0.0 }, providersByDisplayName: providers)
+        return entries.map { ($0.0, colors[$0.0] ?? TMDesign.accent, $0.2) }
     }
 
     var body: some View {
+        let rows = self.rows
         VStack(alignment: .leading, spacing: 5) {
-            if rows.isEmpty {
-                Text("Calibrating model estimates…")
-                    .font(TMType.regular(TMType.micro))
-                    .foregroundStyle(TMDesign.quiet)
-            } else {
-                // One row per model: a bar sized to what the rest of the
-                // quota buys on that model, against the model that gets the
-                // most, so the comparison reads without scanning numbers.
-                let most = max(rows.map(\.remaining).max() ?? 1, 1)
+            if !rows.isEmpty {
+                let most = max(rows.map(\.value).max() ?? 1, 1)
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 7) {
                     ForEach(rows, id: \.name) { row in
                         GridRow(alignment: .center) {
@@ -2112,11 +2116,11 @@ private struct QuotaCycleDrawer: View {
                                     .lineLimit(1)
                             }
                             .fixedSize()
-                            DrawerShareBar(fraction: Double(row.remaining) / Double(most), tint: row.color)
-                            (Text(Format.compact(row.remaining))
+                            DrawerShareBar(fraction: Double(row.value) / Double(most), tint: row.color)
+                            (Text((!showsUsage && row.value > 0 ? "≈" : "") + Format.compact(row.value))
                                 .font(TMType.number(TMType.micro, weight: .medium))
                                 .foregroundColor(.primary)
-                             + Text(" left")
+                             + Text(showsUsage ? " used" : " left")
                                 .font(TMType.regular(TMType.micro))
                                 .foregroundColor(TMDesign.quiet))
                                 .lineLimit(1)
@@ -2125,6 +2129,13 @@ private struct QuotaCycleDrawer: View {
                         }
                     }
                 }
+            }
+            if let roughNote {
+                Text(roughNote)
+                    .font(TMType.regular(TMType.micro))
+                    .foregroundStyle(TMDesign.quiet)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
             }
         }
     }
@@ -2141,7 +2152,7 @@ private struct DrawerShareBar: View {
                 Capsule().fill(Color.primary.opacity(0.06))
                 Capsule()
                     .fill(tint)
-                    .frame(width: max(geo.size.width * min(max(fraction, 0), 1), 4))
+                    .frame(width: fraction > 0 ? max(geo.size.width * min(fraction, 1), 4) : 0)
             }
         }
         .frame(height: 4)

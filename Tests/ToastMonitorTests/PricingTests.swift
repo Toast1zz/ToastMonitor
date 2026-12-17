@@ -102,6 +102,8 @@ final class PricingTests: XCTestCase {
     /// Official long rates, developers.openai.com/api/docs/pricing, 2026-10-31.
     func testGPTLongContextChargesTheWholeRequest() throws {
         let fixtures: [(String, Double, Double, Double, Double, Double, Double, Double, Double)] = [
+            ("gpt-6.3-astra", 8, 0.40, 10, 40, 16, 0.80, 20, 60),
+            ("gpt-6.2-astra", 8, 0.40, 10, 40, 16, 0.80, 20, 60),
             ("gpt-6.1-sol", 2, 0.10, 2.50, 10, 4, 0.20, 5, 15),
             ("gpt-6.1-terra", 1, 0.05, 1.25, 5, 2, 0.10, 2.50, 7.50),
             ("gpt-6-astra", 10, 1, 12.50, 50, 20, 2, 25, 75),

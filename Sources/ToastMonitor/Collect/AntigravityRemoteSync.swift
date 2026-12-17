@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import CryptoKit
+import Darwin
 
 /// Pulls Antigravity's conversation databases from another computer (for
 /// example a Steam Deck) over SSH, so its usage counts like this Mac's.
@@ -35,6 +36,7 @@ final class AntigravityRemoteSync: ObservableObject, @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "toastmonitor.antigravity-remote", qos: .utility)
     private let lock = NSLock()
+    private let publication = NSLock()
     private var running = false
     private var lastAttempt: Int64 = 0
 
@@ -50,14 +52,26 @@ final class AntigravityRemoteSync: ObservableObject, @unchecked Sendable {
     static func hostProblem(_ raw: String) -> String? {
         guard !raw.isEmpty else { return nil }
         guard raw.count <= maxHostLength else { return "Host is too long" }
-        guard let first = raw.first, first.isLetter || first.isNumber else {
+        let isASCIIAlphaNum: (UnicodeScalar) -> Bool = { scalar in
+            (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+        }
+        guard let firstScalar = raw.unicodeScalars.first, isASCIIAlphaNum(firstScalar) else {
             return "Host must start with a letter or number"
         }
-        let allowed = CharacterSet(charactersIn:
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_@")
-        guard raw.unicodeScalars.allSatisfy({ allowed.contains($0) }),
-              raw.filter({ $0 == "@" }).count <= 1, !raw.hasSuffix("@") else {
+        let parts = raw.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else {
             return "Use user@host, such as deck@steamdeck.local"
+        }
+        let allowedPart = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_")
+        for part in parts {
+            guard !part.isEmpty,
+                  let head = part.unicodeScalars.first, isASCIIAlphaNum(head),
+                  part.unicodeScalars.allSatisfy({ allowedPart.contains($0) }) else {
+                return "Use user@host, such as deck@steamdeck.local"
+            }
         }
         return nil
     }
@@ -68,7 +82,7 @@ final class AntigravityRemoteSync: ObservableObject, @unchecked Sendable {
     func setHost(_ raw: String) -> Bool {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.hostProblem(value) == nil else { return false }
-        Database.shared.setSetting(Self.hostKey, value)
+        guard Self.saveHost(value, database: .shared) else { return false }
         lock.lock(); lastAttempt = 0; lock.unlock()
         publish { $0 = Status() }
         if !value.isEmpty { sync() }
@@ -84,16 +98,34 @@ final class AntigravityRemoteSync: ObservableObject, @unchecked Sendable {
         raw.flatMap { Int64($0) } ?? .max
     }
 
-    var sameAccount: Bool {
-        Self.sameAccountSince(Database.shared.setting(Self.sameAccountKey)) != .max
+    static func saveHost(_ host: String, database: Database) -> Bool {
+        guard hostProblem(host) == nil else { return false }
+        return database.inTransaction {
+            if database.setting(hostKey) == host { return true }
+            return database.setSetting(hostKey, host)
+                && database.setSetting(sameAccountKey, nil)
+                && database.setSetting("antigravity_confirmed_device", nil)
+        }
     }
 
-    /// Turning it on counts the other computer's usage from now on only;
-    /// earlier usage stays out, since it may have been another account.
-    func setSameAccount(_ on: Bool) {
-        Database.shared.setSetting(Self.sameAccountKey,
-                                   on ? "\(Int64(Date().timeIntervalSince1970))" : "")
+    static func confirmedSince(database: Database) -> Int64 {
+        guard let host = database.setting(hostKey), !host.isEmpty,
+              database.setting("antigravity_confirmed_device") == digest(host) else { return .max }
+        return sameAccountSince(database.setting(sameAccountKey))
+    }
+
+    var sameAccount: Bool { Self.confirmedSince(database: .shared) != .max }
+
+    @discardableResult
+    func setSameAccount(_ on: Bool) -> Bool {
+        guard let host else { return false }
+        let ok = Database.shared.inTransaction {
+            guard self.host == host else { return false }
+            return Database.shared.setSetting("antigravity_confirmed_device", on ? Self.digest(host) : nil)
+                && Database.shared.setSetting(Self.sameAccountKey, on ? "\(Int64(Date().timeIntervalSince1970))" : nil)
+        }
         objectWillChange.send()
+        return ok
     }
 
     static func digest(_ host: String) -> String {
@@ -107,12 +139,50 @@ final class AntigravityRemoteSync: ObservableObject, @unchecked Sendable {
         return base.appendingPathComponent("ToastMonitor/Remote/antigravity-\(digest(host))", isDirectory: true).path
     }
 
-    /// The mirror to scan, or nil when off or while rsync is writing to it.
-    var readyMirror: Mirror? {
-        guard let host, let root = Self.mirrorRoot(for: host) else { return nil }
-        lock.lock(); let busy = running; lock.unlock()
-        guard !busy, FileManager.default.fileExists(atPath: root) else { return nil }
-        return Mirror(root: root, sourceInstance: "ssh:\(Self.digest(host))")
+    /// Hold a read lease until the collector has closed every SQLite file.
+    func withReadyMirror(_ scan: (Mirror) -> Void) {
+        publication.withLock {
+            guard let host, let root = Self.mirrorRoot(for: host),
+                  FileManager.default.fileExists(atPath: root + "/.verified") else { return }
+            scan(Mirror(root: root, sourceInstance: "ssh:\(Self.digest(host))"))
+        }
+    }
+
+    /// A failed pull or integrity check must leave the previous mirror intact.
+    static func updateMirror(root: String, publication: NSLock,
+                             transfer: (String) -> String?) -> String? {
+        let fm = FileManager.default
+        let target = URL(fileURLWithPath: root)
+        let staging = target.deletingLastPathComponent().appendingPathComponent(".pull-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: staging) }
+        do {
+            if fm.fileExists(atPath: root) {
+                try publication.withLock { try fm.copyItem(at: target, to: staging) }
+            } else {
+                try fm.createDirectory(at: staging, withIntermediateDirectories: true,
+                                       attributes: [.posixPermissions: 0o700])
+            }
+            // SQLite's shared-memory index belongs to the prior WAL.
+            for db in AntigravityParser.conversationPaths(in: staging.path)
+                + [AntigravityParser.summariesPath(in: staging.path)] {
+                if fm.fileExists(atPath: db + "-shm") { try fm.removeItem(atPath: db + "-shm") }
+            }
+            if let failure = transfer(staging.path) { return failure }
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: staging.path)
+            var paths = AntigravityParser.conversationPaths(in: staging.path)
+            let summaries = AntigravityParser.summariesPath(in: staging.path)
+            if fm.fileExists(atPath: summaries) { paths.append(summaries) }
+            guard !paths.isEmpty, paths.allSatisfy({
+                let url = URL(fileURLWithPath: $0)
+                return (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false
+                    && DataMaintenance.isSQLiteFile(url) && DataMaintenance.passesIntegrityCheck(url)
+            }) else { return "Incomplete or unreadable SQLite mirror" }
+            try Data().write(to: staging.appendingPathComponent(".verified"), options: .atomic)
+            return publication.withLock {
+                let flags = fm.fileExists(atPath: root) ? RENAME_SWAP : RENAME_EXCL
+                return renamex_np(staging.path, root, UInt32(flags)) == 0 ? nil : "Could not publish mirror"
+            }
+        } catch { return "Could not stage mirror" }
     }
 
     /// Called every collector tick; pulls at most every `interval` seconds.
@@ -134,8 +204,11 @@ final class AntigravityRemoteSync: ObservableObject, @unchecked Sendable {
         publish { $0.syncing = true }
 
         queue.async { [self] in
-            let error = Self.pull(host: host, into: root)
+            let error = Self.updateMirror(root: root, publication: publication) { staging in
+                Self.pull(host: host, into: staging)
+            }
             lock.lock(); running = false; lock.unlock()
+            guard self.host == host else { self.sync(); return }
             let now = Int64(Date().timeIntervalSince1970)
             publish { status in
                 status.syncing = false
@@ -148,7 +221,7 @@ final class AntigravityRemoteSync: ObservableObject, @unchecked Sendable {
 
     static func rsyncArguments(host: String, root: String) -> [String] {
         [
-            "-a", "--delete", "--timeout=60",
+            "-rt", "--checksum", "--delete", "--timeout=60",
             "-e", "/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=10",
             // Only the conversation databases and their summaries. --delete
             // also drops a -wal file the other side has checkpointed away,
@@ -164,6 +237,76 @@ final class AntigravityRemoteSync: ObservableObject, @unchecked Sendable {
         ]
     }
 
+    static let maxStderrBytes = 64 * 1024
+    static let pullTimeout: TimeInterval = 90
+
+    /// Runs a subprocess with bounded stderr capture and a hard timeout watchdog
+    /// (SIGTERM -> SIGKILL) so a wedged or noisy remote cannot leak memory or
+    /// hold the sync queue forever.
+    static func runBoundedProcess(
+        executable: String,
+        arguments: [String],
+        timeout: TimeInterval = pullTimeout,
+        maxStderrBytes: Int = maxStderrBytes
+    ) -> (status: Int32, stderr: String, timedOut: Bool)? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let errPipe = Pipe()
+        process.standardError = errPipe
+        process.standardOutput = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        final class ErrBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            func append(_ chunk: Data, limit: Int) {
+                lock.lock()
+                let remaining = limit - data.count
+                if remaining > 0 {
+                    data.append(chunk.prefix(remaining))
+                }
+                lock.unlock()
+            }
+            func snapshot() -> Data {
+                lock.lock(); defer { lock.unlock() }; return data
+            }
+        }
+        let errBox = ErrBox()
+        let drainDone = DispatchGroup()
+        drainDone.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let reader = errPipe.fileHandleForReading
+            while let chunk = try? reader.read(upToCount: 4_096), !chunk.isEmpty {
+                errBox.append(chunk, limit: maxStderrBytes)
+            }
+            try? reader.close()
+            drainDone.leave()
+        }
+
+        var timedOut = false
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            if process.isRunning { process.terminate() }
+            if exited.wait(timeout: .now() + 2) == .timedOut,
+               process.isRunning, process.processIdentifier > 0 {
+                Darwin.kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        process.waitUntilExit()
+        _ = drainDone.wait(timeout: .now() + 2)
+        let text = String(decoding: errBox.snapshot().prefix(4_096), as: UTF8.self)
+        return (timedOut ? -1 : process.terminationStatus, text, timedOut)
+    }
+
     /// Runs rsync; nil on success, else a short reason for Settings.
     private static func pull(host: String, into root: String) -> String? {
         do {
@@ -172,26 +315,17 @@ final class AntigravityRemoteSync: ObservableObject, @unchecked Sendable {
         } catch {
             return "Could not create the local copy"
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/rsync")
-        process.arguments = rsyncArguments(host: host, root: root)
-        let errPipe = Pipe()
-        process.standardError = errPipe
-        process.standardOutput = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
+        guard let result = runBoundedProcess(executable: "/usr/bin/rsync",
+                                             arguments: rsyncArguments(host: host, root: root)) else {
             return "Could not start rsync"
         }
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        // 24: a file vanished mid-transfer (a conversation was deleted);
-        // everything else arrived.
-        guard process.terminationStatus != 0, process.terminationStatus != 24 else { return nil }
-        let text = String(decoding: errData.prefix(4_096), as: UTF8.self)
-        NSLog("[ToastMonitor] Antigravity remote pull failed (%d): %@", process.terminationStatus, text)
-        return message(forStatus: process.terminationStatus, stderr: text)
+        if result.timedOut {
+            NSLog("[ToastMonitor] Antigravity remote pull timed out after %.0fs", pullTimeout)
+            return "Device not reachable"
+        }
+        guard result.status != 0 else { return nil }
+        NSLog("[ToastMonitor] Antigravity remote pull failed (%d): %@", result.status, result.stderr)
+        return message(forStatus: result.status, stderr: result.stderr)
     }
 
     static func message(forStatus code: Int32, stderr: String) -> String {

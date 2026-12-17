@@ -48,10 +48,11 @@ final class AntigravityRemoteQuotaTests: XCTestCase {
                        inputTokens: 100, outputTokens: 0, cacheRead: 0, cacheWrite: 0, cost: 1,
                        sourceInstance: instance, eventID: "antigravity:\(id)")
         }
+        XCTAssertTrue(db.setSetting(AntigravityRemoteSync.hostKey, "deck"))
         XCTAssertTrue(db.insertTurns([
             turn("mac", ts: 1_000, instance: "local"),
-            turn("deck-old", ts: 1_000, instance: "ssh:abc"),
-            turn("deck-new", ts: 3_000, instance: "ssh:abc"),
+            turn("deck-old", ts: 1_000, instance: "ssh:" + AntigravityRemoteSync.digest("deck")),
+            turn("deck-new", ts: 3_000, instance: "ssh:" + AntigravityRemoteSync.digest("deck")),
         ]))
         func tokens(_ since: Int64) -> Int64 {
             db.quotaCycleModelTotals(tool: "antigravity", start: 0, end: 10_000,

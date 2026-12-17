@@ -162,6 +162,7 @@ final class AppState: ObservableObject {
         (state.deepSeekBalanceSamples[currency] ?? []).filter { $0.ts >= start }
     }
 
+    private var publishedRevision: UUID?
     private var refreshTimer: Timer?
     private var refreshCoordinator = RefreshCoordinator()
     /// When the in-flight snapshot load started. A load older than the
@@ -289,6 +290,8 @@ final class AppState: ObservableObject {
         let publish: (UsageQueryService.LightSnapshot, UsageQueryService.Snapshot?) -> Void = {
             [weak self] light, complete in
             guard let self, self.refreshCoordinator.generation == generation else { return }
+            guard self.publishedRevision != light.revision else { return }
+            self.publishedRevision = light.revision
             var next = self.state
             next.today = light.today
             next.week = light.week

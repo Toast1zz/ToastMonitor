@@ -15,6 +15,8 @@ let scenarios: [Scenario] = ["light", "dark"].flatMap { appearance in
                  arguments: ["--render-dashboard", "OUTPUT", "720", "1120", "overview"]),
         Scenario(name: "dashboard-analysis-\(appearance)",
                  arguments: ["--render-dashboard", "OUTPUT", "720", "1120", "analysis"]),
+        Scenario(name: "dashboard-performance-\(appearance)",
+                 arguments: ["--render-dashboard", "OUTPUT", "720", "1120", "performance"]),
         Scenario(name: "dashboard-plans-\(appearance)",
                  arguments: ["--render-dashboard", "OUTPUT", "720", "1120", "plans"]),
         Scenario(name: "dashboard-sessions-\(appearance)",
@@ -23,6 +25,8 @@ let scenarios: [Scenario] = ["light", "dark"].flatMap { appearance in
                  arguments: ["--render-popover", "OUTPUT", "820"]),
         Scenario(name: "settings-general-\(appearance)",
                  arguments: ["--render-settings", "OUTPUT", "general"]),
+        Scenario(name: "settings-accounts-\(appearance)",
+                 arguments: ["--render-settings", "OUTPUT", "accounts"]),
         Scenario(name: "settings-sources-\(appearance)",
                  arguments: ["--render-settings", "OUTPUT", "sources"]),
     ]

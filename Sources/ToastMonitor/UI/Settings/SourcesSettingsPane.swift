@@ -21,6 +21,7 @@ struct SourcesSettingsPane: View {
     @State private var saved = false
     @State private var feedError: String?
     @State private var feedDisabled = false
+    @State private var savingFeed = false
     /// Per-tool feedback slots: each tool owns its own "Saved ✓"/"Save
     /// failed" message, so one tool's save never clears another's feedback.
     @State private var sourceSaved: [ToolKind: Bool] = [:]
@@ -69,7 +70,7 @@ struct SourcesSettingsPane: View {
                     }
                 } else {
                     LabeledContent {
-                        Text("Local only")
+                        Text(tool == .antigravity ? "Local + optional SSH" : "Local only")
                     } label: {
                         sourceLabel(tool)
                     }
@@ -110,9 +111,16 @@ struct SourcesSettingsPane: View {
                         feedError = problem
                         return
                     }
-                    DispatchQueue.global(qos: .userInitiated).async {
+                    savingFeed = true
+                    SettingsWriteQueue.shared.async {
                         let ok = HermesRemoteClient.shared.provision(url: raw.isEmpty ? nil : raw)
                         DispatchQueue.main.async {
+                            savingFeed = false
+                            if ok {
+                                if raw.isEmpty { reloadFromDatabase() }
+                                remote.reloadConfiguration()
+                                CollectorEngine.shared.scheduleScan(force: true)
+                            }
                             saved = ok
                             feedError = ok ? nil : "Save failed (database unavailable)"
                             feedDisabled = ok && raw.isEmpty
@@ -127,6 +135,7 @@ struct SourcesSettingsPane: View {
                 .help("Pull now")
                 .accessibilityLabel("Pull now")
             }
+            .disabled(savingFeed)
         } header: {
             Text("Remote Feed")
         } footer: {
@@ -148,7 +157,7 @@ struct SourcesSettingsPane: View {
                     Text(err).foregroundStyle(TMDesign.danger)
                 }
                 if feedDisabled {
-                    Text("Remote feed disabled").foregroundStyle(TMDesign.accent)
+                    Text("Remote feed disabled. Sources switched to Local.").foregroundStyle(TMDesign.accent)
                 } else if saved {
                     Text("Saved").foregroundStyle(TMDesign.accent)
                 }
@@ -178,6 +187,8 @@ struct SourcesSettingsPane: View {
                     DispatchQueue.main.async {
                         guard sourceGeneration[tool] == generation else { return }
                         if ok {
+                            remote.reloadConfiguration()
+                            CollectorEngine.shared.scheduleScan(force: true)
                             sources[tool] = newValue
                             effectiveSources[tool] = newValue
                             sourceSaved[tool] = true
@@ -235,17 +246,29 @@ struct DataSettingsPane: View {
     /// ordering DataMaintenance.pruneBackups uses to decide what survives.
     @State private var backups: [URL] = []
     @State private var pendingRestoreBackup: URL?
+    @State private var routineBackupFailed = false
 
     var body: some View {
         Section {
-            LabeledContent("Export database") {
+            LabeledContent("Export private usage data") {
                 Button("Export…") { exportDatabase() }
                     .disabled(isWorking)
             }
         } header: {
-            Text("Backup")
+            Text("Export")
         }
-        .onAppear { loadBackups() }
+        .onAppear {
+            loadBackups()
+            loadRoutineBackupStatus()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: DataMaintenance.routineBackupStatusDidChangeNotification)) { _ in
+            loadRoutineBackupStatus()
+            loadBackups()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: TMNotifications.databaseReplaced)) { _ in
+            loadRoutineBackupStatus()
+            loadBackups()
+        }
 
         Section {
             LabeledContent("Rebuild local usage data") {
@@ -253,12 +276,12 @@ struct DataSettingsPane: View {
                     .disabled(isWorking)
             }
             if let preview {
-                LabeledContent("Rebuilt from logs") {
+                LabeledContent("Eligible for rebuild") {
                     Text(Self.scope(preview.turns, preview.sessions, preview.tokens))
                         .tmMonospacedDigit()
                 }
                 if preview.keptSessions > 0 {
-                    LabeledContent("Kept, log no longer exists") {
+                    LabeledContent("Kept outside rebuild") {
                         Text(Self.scope(preview.keptTurns, preview.keptSessions, preview.keptTokens))
                             .tmMonospacedDigit()
                     }
@@ -310,9 +333,9 @@ struct DataSettingsPane: View {
 
     private func exportDatabase() {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "ToastMonitor-backup-\(Int64(Date().timeIntervalSince1970)).db"
+        panel.nameFieldStringValue = "ToastMonitor-usage-\(Int64(Date().timeIntervalSince1970)).db"
         panel.canCreateDirectories = true
-        panel.message = "The export includes session titles and project names."
+        panel.message = "Private usage export includes titles, projects, session IDs and subscriptions. Credentials, source settings and scan paths are excluded. Use Automatic Backups to restore."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         isWorking = true
         DispatchQueue.global(qos: .userInitiated).async {
@@ -329,6 +352,10 @@ struct DataSettingsPane: View {
     /// decides which are kept, and any of them can be restored from here.
     private var backupsSection: some View {
         Section {
+            if routineBackupFailed {
+                Text("Automatic backup failed. Check disk space and permissions. Retrying in five minutes.")
+                    .foregroundStyle(TMDesign.danger)
+            }
             if backups.isEmpty {
                 Text("No backups yet")
                     .foregroundStyle(.secondary)
@@ -366,6 +393,15 @@ struct DataSettingsPane: View {
         DispatchQueue.global(qos: .utility).async {
             let urls = DataMaintenance.availableBackups()
             DispatchQueue.main.async { backups = urls }
+        }
+    }
+
+    private func loadRoutineBackupStatus() {
+        DispatchQueue.global(qos: .utility).async {
+            let failed = Database.shared.setting("routine_backup_failed") != nil
+            DispatchQueue.main.async {
+                if routineBackupFailed != failed { routineBackupFailed = failed }
+            }
         }
     }
 
@@ -409,19 +445,11 @@ struct DataSettingsPane: View {
                 let value = try DataMaintenance.repair()
                 DispatchQueue.main.async {
                     receipt = value
-                    message = "Backup: \(value.backupPath)"
-                    // Reset here rather than relying on loadPreview()'s side
-                    // effect: loadPreview() sets isWorking = true then wipes
-                    // `message` to nil before its own async read completes,
-                    // which cleared this success message before it could be
-                    // seen and left the spinner stuck if the scan callback
-                    // below never fired.
+                    message = "Rebuild complete. Backup: \(value.backupPath)"
                     isWorking = false
                     loadBackups()
-                    CollectorEngine.shared.scheduleScan(force: true) { _ in
-                        app.refresh()
-                        refreshPreviewQuietly()
-                    }
+                    app.refresh()
+                    refreshPreviewQuietly()
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -485,7 +513,7 @@ private struct AntigravityRemoteSection: View {
             }
             Toggle("Same Google account as this Mac", isOn: Binding(
                 get: { sync.sameAccount },
-                set: { sync.setSameAccount($0) }
+                set: { problem = sync.setSameAccount($0) ? nil : "Could not save account preference" }
             ))
             .disabled(sync.host == nil)
         } header: {
@@ -494,6 +522,11 @@ private struct AntigravityRemoteSection: View {
             status
         }
         .onAppear { host = Database.shared.setting(AntigravityRemoteSync.hostKey) ?? "" }
+        .onReceive(NotificationCenter.default.publisher(for: TMNotifications.databaseReplaced)) { _ in
+            host = Database.shared.setting(AntigravityRemoteSync.hostKey) ?? ""
+            saved = false
+            problem = nil
+        }
         .onChange(of: host) { _ in
             problem = nil
             saved = false

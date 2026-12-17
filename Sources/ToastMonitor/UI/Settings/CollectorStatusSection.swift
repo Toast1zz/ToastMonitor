@@ -30,20 +30,20 @@ struct CollectorStatusSection: View {
     }
 
     enum Status: String {
-        case synced = "Synced", stale = "Stale", error = "Error", idle = "Idle"
+        case synced = "Synced", stale = "Stale", error = "Error", idle = "Idle", missing = "No data", off = "Off"
 
         var symbol: String {
             switch self {
             case .synced: return "checkmark.circle.fill"
             case .stale: return "clock.badge.exclamationmark"
             case .error: return "xmark.circle.fill"
-            case .idle: return "circle.dashed"
+            case .idle, .missing, .off: return "circle.dashed"
             }
         }
 
         var color: Color {
             switch self {
-            case .synced, .idle: return .secondary
+            case .synced, .idle, .missing, .off: return .secondary
             case .stale: return TMDesign.warning
             case .error: return TMDesign.danger
             }
@@ -136,37 +136,47 @@ struct CollectorStatusSection: View {
         var out = tools.map { tool -> Row in
             let h = health.sources.first { $0.tool == tool.rawValue }
             let status: Status
-            if h?.error != nil {
+            if h?.missing == true {
+                status = .missing
+            } else if h?.error != nil {
                 status = .error
             } else if h?.isStale == true {
                 status = .stale
-            } else if (h?.lastScan ?? 0) > 0 {
+            } else if (h?.lastScan ?? 0) > 0 && (h?.lastRows ?? 0) > 0 {
                 status = .synced
             } else {
                 status = .idle
             }
+            let missing = h?.missing == true
             return Row(id: tool.rawValue, name: tool.displayName, symbol: tool.symbol, color: tool.color,
                        mode: (remoteSources[tool] ?? false) ? "Remote" : "Local",
-                       status: status, lastScan: h?.lastScan ?? 0,
-                       imported: h.map { "\($0.lastRows)" } ?? "—",
-                       failed: h.map { "\($0.failedRows)" } ?? "—",
-                       duration: h.map { String(format: "%.0f ms", $0.durationMs) } ?? "—",
+                       status: status, lastScan: missing ? 0 : (h?.lastScan ?? 0),
+                       imported: missing ? "—" : (h.map { "\($0.lastRows)" } ?? "—"),
+                       failed: missing ? "—" : (h.map { "\($0.failedRows)" } ?? "—"),
+                       duration: missing ? "—" : (h.map { String(format: "%.0f ms", $0.durationMs) } ?? "—"),
                        error: h?.error)
         }
         let st = remote.status
+        let remoteConfigured = !remote.feedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let remoteStatus: Status
-        if st.error != nil {
+        if !remoteConfigured {
+            remoteStatus = .off
+        } else if st.error != nil {
             remoteStatus = .error
         } else if st.lastSync > 0,
                   Date().timeIntervalSince1970 - TimeInterval(st.lastSync) > SourceHealth.staleThreshold {
             remoteStatus = .stale
+        } else if st.lastSync > 0 && st.lastRows > 0 {
+            remoteStatus = .synced
         } else {
-            remoteStatus = st.lastSync > 0 ? .synced : .idle
+            remoteStatus = .idle
         }
         out.append(Row(id: "remote-feed", name: "Remote Feed", symbol: "externaldrive.badge.icloud",
                        color: TMDesign.accent, mode: "Remote", status: remoteStatus,
-                       lastScan: st.lastSync, imported: "\(st.lastRows)", failed: "—",
-                       duration: "—", error: st.error))
+                       lastScan: remoteConfigured ? st.lastSync : 0,
+                       imported: remoteConfigured ? "\(st.lastRows)" : "—",
+                       failed: "—", duration: "—",
+                       error: remoteConfigured ? st.error : nil))
         return out
     }
 
@@ -208,7 +218,7 @@ struct CollectorStatusSection: View {
                 testing = false
                 let remoteErr = HermesRemoteClient.shared.status.error
                 if receipt.failedSources.isEmpty && remoteErr == nil {
-                    testResult = ("Scan complete · \(receipt.turns) new", true)
+                    testResult = ("Scan complete · \(receipt.turns) local changes", true)
                 } else {
                     var parts = receipt.failedSources
                     if let remoteErr { parts.append("Remote Feed: \(remoteErr)") }

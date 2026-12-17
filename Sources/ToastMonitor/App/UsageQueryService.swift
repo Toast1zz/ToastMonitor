@@ -51,6 +51,7 @@ final class UsageQueryService: @unchecked Sendable {
         var deepSeekBalanceSamples: [String: [(ts: Int64, value: Double)]] = [:]
         var lastScan: Int64
         var fetchedAt: Int64
+        let revision = UUID()
     }
 
     /// Complete dashboard snapshot. `light` is computed once and reused,
@@ -72,6 +73,7 @@ final class UsageQueryService: @unchecked Sendable {
     /// Daily aggregate / heatmap cache, same keying, so the popover's
     /// minute ticker does not rerun the 371-day GROUP BY.
     private var cachedDailyAggs: (key: String, aggs: [Database.DayAgg])?
+    private var cachedDailyAggsByModel: (key: String, aggs: [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64, cacheWrite: Int64)])?
     private var cachedPerfPoints: (key: String, points: [PerfPoint])?
     /// Estimated Claude tokens used outside this Mac. Recomputed only when a
     /// new quota sample lands or every 5 minutes — not on every new turn,
@@ -113,6 +115,7 @@ final class UsageQueryService: @unchecked Sendable {
             self.cachedLight = nil
             self.cachedSnapshot = nil
             self.cachedDailyAggs = nil
+            self.cachedDailyAggsByModel = nil
             DispatchQueue.main.async { completion() }
         }
     }
@@ -122,6 +125,7 @@ final class UsageQueryService: @unchecked Sendable {
             self.cachedLight = nil
             self.cachedSnapshot = nil
             self.cachedDailyAggs = nil
+            self.cachedDailyAggsByModel = nil
             self.cachedPerfPoints = nil
             self.cachedElsewhere = nil
             if let completion {
@@ -164,13 +168,13 @@ final class UsageQueryService: @unchecked Sendable {
 
     func loadDailyAggs(days: Int, completion: @escaping @MainActor @Sendable ([Database.DayAgg]) -> Void) {
         queue.async {
-            let todayKey = Self.localDayKey(self.currentDate())
-            let key = "\(self.database.dataVersionKey())|day=\(todayKey)|days=\(days)"
+            let now = self.currentDate()
+            let key = "\(self.cacheKey(configuration: .init(), now: now))|days=\(days)"
             if let c = self.cachedDailyAggs, c.key == key {
                 DispatchQueue.main.async { completion(c.aggs) }
                 return
             }
-            let aggs = self.database.dailyAggregates(days: days)
+            let aggs = self.database.dailyAggregates(days: days, now: now)
             self.dailyComputations += 1
             self.cachedDailyAggs = (key, aggs)
             DispatchQueue.main.async { completion(aggs) }
@@ -247,14 +251,21 @@ final class UsageQueryService: @unchecked Sendable {
 
     func loadDailyAggsByModel(days: Int, completion: @escaping @MainActor @Sendable ([(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64, cacheWrite: Int64)]) -> Void) {
         queue.async {
-            let aggs = self.database.dailyAggregatesByModel(days: days)
+            let now = self.currentDate()
+            let key = "\(self.cacheKey(configuration: .init(), now: now))|days=\(days)"
+            if let c = self.cachedDailyAggsByModel, c.key == key {
+                DispatchQueue.main.async { completion(c.aggs) }
+                return
+            }
+            let aggs = self.database.dailyAggregatesByModel(days: days, now: now)
+            self.cachedDailyAggsByModel = (key, aggs)
             DispatchQueue.main.async { completion(aggs) }
         }
     }
     private func cacheKey(configuration: UsagePeriodConfiguration, now: Date) -> String {
         let nowTs = Int64(now.timeIntervalSince1970)
         let settled = elsewhereSettledKey(now: nowTs)
-        let futureTick = database.hasTurnsAfter(nowTs) ? "f:\(nowTs / 5)" : "p"
+        let futureTick = database.hasTurnsAfter(nowTs) ? "f:\(nowTs)" : "p"
         return "\(database.dataVersionKey())|\(settled)|\(futureTick)|\(configuration.cacheKey(now: now))"
     }
 
@@ -340,7 +351,7 @@ final class UsageQueryService: @unchecked Sendable {
     private func compute(configuration: UsagePeriodConfiguration, now: Date) -> Snapshot {
         fullComputations += 1
         let light = computeLight(configuration: configuration, now: now)
-        let annualAggs = database.dailyAggregates(days: 371)
+        let annualAggs = database.dailyAggregates(days: 371, now: now)
         return Snapshot(
             light: light,
             // Model totals are computed once in the light snapshot.

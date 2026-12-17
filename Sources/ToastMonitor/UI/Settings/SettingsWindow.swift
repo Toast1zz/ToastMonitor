@@ -359,9 +359,11 @@ private final class SettingsPaneHost {
     private let hosting: NSHostingView<SettingsPaneView>
     func setViewportHeight(_ height: CGFloat) {
         let clamped = max(120, height)
-        viewportHeight = clamped
-        hosting.rootView = SettingsPaneView(pane: pane, viewportHeight: clamped) { [weak self] height in
-            self?.adopt(height)
+        if viewportHeight != clamped {
+            viewportHeight = clamped
+            hosting.rootView = SettingsPaneView(pane: pane, viewportHeight: clamped) { [weak self] height in
+                self?.adopt(height)
+            }
         }
         guard abs(heightConstraint.constant - clamped) > 0.5 else { return }
         heightConstraint.constant = clamped

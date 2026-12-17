@@ -71,6 +71,25 @@ enum QuotaCycleEstimator {
         let nonLocalPct: Int?
         let modelCapacities: [ModelCapacity]
         let isCalibrated: Bool
+
+        // Reject conflicting projections for nested windows without inventing a
+        // fixed ratio. The recorded usage and service percentages stand.
+        func checkedAgainstShortWindow(_ short: CycleSummary?) -> CycleSummary {
+            guard source == "codex", windowKey == "Weekly",
+                  let short, short.source == source, short.windowKey == "5h",
+                  windowStart <= short.windowStart, windowEnd >= short.windowEnd,
+                  let weeklyTotal = estimatedTotalTokens, let shortTotal = short.estimatedTotalTokens,
+                  weeklyTotal < shortTotal else { return self }
+            return CycleSummary(source: source, windowKey: windowKey, windowStart: windowStart,
+                                windowEnd: windowEnd, usedPercent: usedPercent, localTokens: localTokens,
+                                localCost: localCost, models: models, estimatedPoolCost: nil,
+                                estimatedTotalTokens: nil, estimatedRemainingTokens: nil, nonLocalPct: nil,
+                                modelCapacities: [], isCalibrated: false)
+        }
+
+        var isRoughProjection: Bool {
+            !isCalibrated && estimatedTotalTokens != nil && usedPercent < minFallbackUsedPercent
+        }
     }
 
     /// Minimum local tokens for a sample interval to participate in calibration
@@ -86,7 +105,7 @@ enum QuotaCycleEstimator {
     /// Without history, the total is extrapolated from the current percent, and
     /// a whole percent hides up to half a point: at 1% the true use is anywhere
     /// in 0.5–1.5%, so the total could be off by half. At 10% the error is at
-    /// most 5%. Below this, no total is shown.
+    /// most 5%. Earlier weekly projections must be identified as rough.
     static let minFallbackUsedPercent: Double = 10.0
     /// Two reset timestamps within this distance belong to the same cycle.
     static let sameWindowTolerance: Int64 = 3_600
@@ -116,14 +135,18 @@ enum QuotaCycleEstimator {
         let localCost = models.reduce(0.0) { $0 + $1.apiCost }
 
         // 1. Historical cost-per-point calibration.
-        let calibrated = calibratePool(samples: samples, intervalLocals: intervalLocals, windowSeconds: windowSeconds)
+        // A partial cost (e.g. an older, priced model plus an unpriced
+        // new model) cannot represent the cost of the current Codex mix.
+        let missingPrices = source == "codex" && rawModels.contains { $0.tokens > 0 && $0.apiCost <= 0 }
+        let calibrated = missingPrices ? nil : calibratePool(
+            samples: samples, intervalLocals: intervalLocals, windowSeconds: windowSeconds)
         let isCalibrated = calibrated != nil
 
         // 2. Pool cost capacity: prefer historical calibration; fall back to
-        //    current cycle once usedPercent >= 5% and localCost > 0.
+        //    current cycle when its cost and percentage are usable.
         let estimatedPoolCost: Double? = {
             if let calibrated { return calibrated.poolCost }
-            guard clampedUsed >= minFallbackUsedPercent, localCost > 0 else { return nil }
+            guard !missingPrices, clampedUsed >= minFallbackUsedPercent, localCost > 0 else { return nil }
             return localCost / (clampedUsed / 100.0)
         }()
 
@@ -178,19 +201,26 @@ enum QuotaCycleEstimator {
         var estimatedTotalTokens: Int64?
         var estimatedRemainingTokens: Int64?
 
+        // Weekly percentages can stay small for days. Give an explicitly
+        // rough projection at the observed mix from two points, never a
+        // dollar price or an inferred multiplier of the five-hour limit.
+        let earlyWeekly = source == "codex" && windowSeconds == 7 * 86400
+            && clampedUsed >= minCalibrationDeltaPct && localTokens >= minCalibrationTokens
         if let poolCost = estimatedPoolCost, poolCost > 0 {
-            if let tpd = poolTokensPerDollar, tpd.isFinite, tpd > 0 {
-                let remTokens = max(0, Int64((poolCost * remainingFraction * tpd).rounded()))
+            if let tpd = poolTokensPerDollar, tpd.isFinite, tpd > 0,
+               let remTokens = safeTokenCount(poolCost * remainingFraction * tpd),
+               let totalTokens = localTokens > 0
+                   ? safeAdd(localTokens, remTokens)
+                   : safeTokenCount(poolCost * tpd) {
                 estimatedRemainingTokens = remTokens
-                estimatedTotalTokens = localTokens > 0
-                    ? localTokens + remTokens
-                    : max(0, Int64((poolCost * tpd).rounded()))
+                estimatedTotalTokens = totalTokens
             }
-        } else if localTokens > 0, clampedUsed >= minFallbackUsedPercent {
-            // Unpriced model fallback (cost == 0): extrapolate directly by tokens.
-            let total = Int64((Double(localTokens) / (clampedUsed / 100.0)).rounded())
-            estimatedTotalTokens = max(localTokens, total)
-            estimatedRemainingTokens = max(0, total - localTokens)
+        } else if localTokens > 0, clampedUsed >= minFallbackUsedPercent || earlyWeekly {
+            // Use observed tokens per point, independent of API prices.
+            if let total = safeTokenCount(Double(localTokens) / (clampedUsed / 100.0)) {
+                estimatedTotalTokens = max(localTokens, total)
+                estimatedRemainingTokens = max(0, total - localTokens)
+            }
         }
 
         // 4. Non-local share detection (only when historically calibrated).
@@ -210,8 +240,10 @@ enum QuotaCycleEstimator {
         var capacities: [ModelCapacity] = []
         if let poolCost = estimatedPoolCost, poolCost > 0 {
             for (model, tpd) in modelRates.prefix(6) {
-                let rem = max(0, Int64((poolCost * remainingFraction * tpd).rounded()))
-                let total = localTokens > 0 ? localTokens + rem : max(0, Int64((poolCost * tpd).rounded()))
+                guard let rem = safeTokenCount(poolCost * remainingFraction * tpd),
+                      let total = localTokens > 0
+                          ? safeAdd(localTokens, rem)
+                          : safeTokenCount(poolCost * tpd) else { continue }
                 capacities.append(ModelCapacity(
                     displayName: model.displayName,
                     provider: model.provider,
@@ -224,6 +256,15 @@ enum QuotaCycleEstimator {
                 if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens < rhs.totalTokens }
                 return lhs.displayName < rhs.displayName
             }
+        }
+
+        // With exactly one observed model the mix projection applies
+        // to that model alone. Never attribute a mixed pool to each row.
+        if source == "codex", capacities.isEmpty, models.count == 1, let model = models.first,
+           let total = estimatedTotalTokens, let remaining = estimatedRemainingTokens {
+            capacities = [.init(displayName: model.displayName, provider: model.provider,
+                                shortName: compactModelLabel(model.displayName),
+                                totalTokens: total, remainingTokens: remaining)]
         }
 
         return CycleSummary(
@@ -242,6 +283,16 @@ enum QuotaCycleEstimator {
             modelCapacities: capacities,
             isCalibrated: isCalibrated
         )
+    }
+
+    private static func safeTokenCount(_ value: Double) -> Int64? {
+        guard value.isFinite, value >= 0 else { return nil }
+        return Int64(exactly: value.rounded())
+    }
+
+    private static func safeAdd(_ lhs: Int64, _ rhs: Int64) -> Int64? {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? nil : sum
     }
 
     private static func mergeModels(_ rawModels: [RawModelUsage]) -> [ModelEntry] {

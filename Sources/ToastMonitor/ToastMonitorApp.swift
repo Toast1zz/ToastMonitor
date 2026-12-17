@@ -65,8 +65,8 @@ Credentials (secret values are read from stdin):
 
 UI verification:
   --render-popover PATH [HEIGHT] [--period today|week|month|all]
-  --render-dashboard PATH [HEIGHT] [WIDTH] [overview|analysis|plans|sessions]
-  --render-settings PATH [general|appearance|sources|data|updates] [HEIGHT]
+  --render-dashboard PATH [HEIGHT] [WIDTH] [overview|analysis|performance|plans|sessions]
+  --render-settings PATH [general|appearance|sources|accounts|data|updates] [HEIGHT]
   --show-panel [--backdrop white|dark] [--appearance light|dark] [--demo] [--capture PATH]
                                      --demo: made-up data; needs TM_DATABASE_PATH
   --show-dashboard [--tab overview|analysis|performance|plans|sessions] [--appearance light|dark] [--demo] [--capture-dashboard PATH]

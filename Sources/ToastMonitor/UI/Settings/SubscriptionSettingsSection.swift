@@ -19,8 +19,14 @@ struct SubscriptionSettingsSection: View {
     @State private var dateError = false
     @State private var databaseError: String?
     @State private var pendingDelete: Database.Subscription?
+    @State private var saving = false
 
+    var formOnly = false
     var body: some View {
+        if formOnly { subscriptionForm } else { settings }
+    }
+
+    private var settings: some View {
         Section {
             ForEach(app.subscriptions) { sub in
                 LabeledContent {
@@ -197,12 +203,16 @@ struct SubscriptionSettingsSection: View {
             }
 
             HStack {
+                if saving {
+                    ProgressView().controlSize(.small)
+                }
                 Spacer()
                 Button("Cancel") { showForm = false }
                     .keyboardShortcut(.cancelAction)
+                    .disabled(saving)
                 Button("Save") { saveSubscription() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(saving || name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
         .padding(24)
@@ -214,10 +224,11 @@ struct SubscriptionSettingsSection: View {
     /// in release builds (which emits a symbolic reference to SwiftUICore's
     /// `View.tag(_:includeOptional:)` opaque type descriptor).
     var subscriptionFormAnyView: AnyView {
-        AnyView(subscriptionForm)
+        AnyView(SubscriptionSettingsSection(formOnly: true))
     }
 
     private func saveSubscription() {
+        guard !saving else { return }
         guard !name.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         guard let p = Double(price.trimmingCharacters(in: .whitespaces)), p.isFinite, p >= 0 else {
             priceError = true
@@ -242,9 +253,11 @@ struct SubscriptionSettingsSection: View {
             cycle: cycle,
             price: p,
             currency: "USD")
+        saving = true
         DispatchQueue.global(qos: .userInitiated).async {
             let ok = Self.persist(sub)
             DispatchQueue.main.async {
+                saving = false
                 if ok {
                     showForm = false
                     databaseError = nil
@@ -290,7 +303,7 @@ struct SubscriptionSettingsSection: View {
         case "go": return ToolKind.opencode.color
         case "openrouter": return ToolKind.openrouter.color
         case "claude": return ToolKind.claude.color
-        case "openai", "chatgpt", "codex": return ToolKind.codex.color
+        case "openai", "chatgpt", "codex": return TMDesign.openAI
         case "grok": return TMDesign.grok
         case "google": return TMDesign.antigravity
         default: return .gray

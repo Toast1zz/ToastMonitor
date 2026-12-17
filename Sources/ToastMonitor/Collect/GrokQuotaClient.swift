@@ -106,15 +106,18 @@ final class GrokQuotaClient: ObservableObject {
 
     /// Off until the user opts in. Enabling can run `grok` in the background
     /// when the saved access token is expired.
+    let preferenceWriter = QuotaPreferenceWriter()
+
     func setEnabled(_ on: Bool) {
-        guard on != enabled else { return }
-        DispatchQueue.global(qos: .utility).async {
-            _ = Database.shared.setSetting(Self.enabledSettingKey, on ? "1" : nil)
+        guard on != enabled || preferenceWriter.saving || preferenceWriter.error != nil else { return }
+        if !on { applyEnabled(false) }
+        preferenceWriter.save(key: Self.enabledSettingKey, on: on) { [weak self] saved in
+            if saved && on { self?.applyEnabled(true) }
         }
-        applyEnabled(on)
     }
 
     func reloadFromDatabase() {
+        preferenceWriter.invalidate()
         let on = Database.shared.setting(Self.enabledSettingKey) == "1"
         applyEnabled(on)
     }
@@ -479,8 +482,7 @@ final class GrokQuotaClient: ObservableObject {
     /// Subscription accounts as "SuperGrok".
     nonisolated static func plan(subscriptions: [Database.Subscription], apiPlan: String?,
                                  now: Date = Date()) -> String? {
-        let nowSeconds = Int64(now.timeIntervalSince1970)
-        return subscriptions.first { $0.plan == "grok" && ($0.endDate == 0 || $0.endDate > nowSeconds) }?.name
+        return SubscriptionMath.recordedName("grok", in: subscriptions, now: now)
             ?? apiPlan
     }
 

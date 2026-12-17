@@ -170,7 +170,7 @@ final class TurnRollupTests: XCTestCase {
         """)
         assertRollupMatchesRaw("external updates")
 
-        XCTAssertTrue(db.resetLocalUsage(claudePaths: ["/tmp/s1.jsonl"], codexPaths: []))
+        XCTAssertFalse(db.resetLocalUsage(claudePaths: [tmpPath + ".missing.jsonl"], codexPaths: []))
         assertRollupMatchesRaw("reset one session")
 
         let backupPath = tmpPath + ".bak"
@@ -210,7 +210,7 @@ final class TurnRollupTests: XCTestCase {
         XCTAssertTrue(db.insertTurns(randomTurns(100, seed: 8)))
         assertRollupMatchesRaw("after upgrade")
         reopen()
-        XCTAssertEqual(db.setting("turn_rollup_schema"), "6")
+        XCTAssertEqual(db.setting("turn_rollup_schema"), "7")
     }
 
     func testLegacyStoreWithoutRollupIsBackfilled() {

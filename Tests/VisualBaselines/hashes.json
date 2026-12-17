@@ -3,14 +3,18 @@
   "dashboard-analysis-light" : "ffff9f81b025b36784018001800180018001800180018001c001bfff8001ffff",
   "dashboard-overview-dark" : "000078007ffe40007ffe7ffe7ffe7ffe7ffe00007ffe7ffe7ffe7ffe7ffe0000",
   "dashboard-overview-light" : "ffff87ffb127b7ffbf3f8181818181818181ffffbfff8001800180018001ffff",
+  "dashboard-performance-dark" : "7c1efe1e00000000000000000000000003c00000000000000000000000000000",
+  "dashboard-performance-light" : "03e101e1fffffffffffffffffffffffffc3fffffffffffffffffffffffffffff",
   "dashboard-plans-dark" : "6000f078ffff7ffe000000000000000000000000000000000000000000000000",
   "dashboard-plans-light" : "9ff90ff900008001ffffffffffffffffffffffffffffffffffffffffffffffff",
   "dashboard-sessions-dark" : "000058027ffe7ffe7ffe7ffe7ffe7ffe7ffe7ffe7ffe7ffe7ffe7ffe7ffe0000",
   "dashboard-sessions-light" : "ffff87fd8801800180018001800180018001800180018001800180018001ffff",
   "popover-home-dark" : "00007ffe7ffe7ffe7ff87c0e7ffe780c7e0e7ffe7ffe7ffe0000000000000000",
   "popover-home-light" : "ffff80018001804d806f83f1801187f383f1800180018001ffffffffffffffff",
+  "settings-accounts-dark" : "000060007ffe7ffe7ffe7ffe7ffe7ffe7ffe7ffe60007f807f80000000000000",
+  "settings-accounts-light" : "ffff9fff800180018001800188018001800180019fff807f807fffffffffffff",
   "settings-general-dark" : "00007ffe7ffe7ffe7ffe7fc060007ffe00000000000000000000000000000000",
   "settings-general-light" : "ffff8001800180018001803b9fff8001ffffffffffffffffffffffffffffffff",
-  "settings-sources-dark" : "0000701e7ffe7ffe7ffe7ffe7ffe7006700076fe600070fe307e000000000000",
-  "settings-sources-light" : "ffff8fe1800180018001800180018ff98fff8f019fff8f01cf81ffffffffffff"
+  "settings-sources-dark" : "000070007fde701e701e701e7ffe701e600060fe2c007e0c7efe6002606c78fe",
+  "settings-sources-light" : "ffff8fef8fe18fe18fe18fe187f98fe19fff9f0183ff81f381f19fff9f93cf01"
 }

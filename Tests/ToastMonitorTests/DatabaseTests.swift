@@ -284,7 +284,13 @@ final class DatabaseTests: XCTestCase {
         XCTAssertEqual(db.turnCount(), 1)
     }
 
-    func testLocalRebuildPreviewBackupResetAndRestore() {
+    func testLocalRebuildPreviewBackupResetAndRestore() throws {
+        let dir = URL(fileURLWithPath: tmpPath + "-logs")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = dir.appendingPathComponent("s1.jsonl")
+        let line = #"{"type":"assistant","sessionId":"s1","message":{"id":"m1","model":"m","usage":{"input_tokens":43,"output_tokens":2}}}"#
+        try Data((line + "\n").utf8).write(to: log)
         let turn = TurnRecord(tool: .claude, sessionID: "s1", project: nil, model: "m",
                               ts: 100, inputTokens: 10, outputTokens: 5,
                               cacheRead: 2, cacheWrite: 0, cost: 0,
@@ -294,7 +300,7 @@ final class DatabaseTests: XCTestCase {
             SessionInfo(tool: .claude, sessionID: "s1", title: nil, project: nil,
                         model: "m", created: 100, updated: 100)
         ]))
-        let preview = db.previewLocalRebuild(claudePaths: ["/tmp/claude-root/s1.jsonl"], codexPaths: [])
+        let preview = db.previewLocalRebuild(claudePaths: [log.path], codexPaths: [])
         XCTAssertEqual(preview.turns, 1)
         XCTAssertEqual(preview.sessions, 1)
         XCTAssertEqual(preview.tokens, 17)
@@ -303,9 +309,11 @@ final class DatabaseTests: XCTestCase {
         let backup = tmpPath + ".backup"
         defer { try? FileManager.default.removeItem(atPath: backup) }
         XCTAssertTrue(db.backup(to: backup))
-        XCTAssertTrue(db.resetLocalUsage(claudePaths: ["/tmp/claude-root/s1.jsonl"], codexPaths: []))
-        XCTAssertEqual(db.turnCount(), 0)
+        XCTAssertTrue(db.resetLocalUsage(claudePaths: [log.path], codexPaths: []))
+        XCTAssertEqual(db.turnCount(), 1)
+        XCTAssertEqual(db.totals(from: 0, to: .max).input, 43)
         XCTAssertTrue(db.restore(from: backup))
+        XCTAssertEqual(db.totals(from: 0, to: .max).input, 10)
         XCTAssertEqual(db.turnCount(), 1)
     }
 
@@ -327,11 +335,11 @@ final class DatabaseTests: XCTestCase {
         XCTAssertEqual(preview.keptSessions, 2)
         XCTAssertEqual(preview.keptTokens, 30)
 
-        XCTAssertTrue(db.resetLocalUsage(claudePaths: claude, codexPaths: [codexLog]))
-        XCTAssertEqual(db.turnCount(), 2, "only the sessions with no log survive untouched")
-        XCTAssertEqual(db.totals(from: 0, to: .max, tool: .claude).count, 1)
-        XCTAssertEqual(db.totals(from: 0, to: .max, tool: .codex).count, 1)
-        XCTAssertEqual(db.scanState(cowork).size, 0, "Cowork logs must be read again too")
+        XCTAssertFalse(db.resetLocalUsage(claudePaths: claude, codexPaths: [codexLog]))
+        XCTAssertEqual(db.turnCount(), 5, "a list of names cannot authorize a destructive reset")
+        XCTAssertEqual(db.totals(from: 0, to: .max, tool: .claude).count, 3)
+        XCTAssertEqual(db.totals(from: 0, to: .max, tool: .codex).count, 2)
+        XCTAssertEqual(db.scanState(cowork).size, 1152, "failed rebuild leaves the cursor intact")
     }
 
     func testDailyAggregatesCountCallsRatherThanDays() {
@@ -340,7 +348,7 @@ final class DatabaseTests: XCTestCase {
                        ts: Int64(Date().timeIntervalSince1970), inputTokens: 1, outputTokens: 1,
                        cacheRead: 0, cacheWrite: 0, cost: 0, eventID: "call-1"),
             TurnRecord(tool: .claude, sessionID: "s1", project: nil, model: "m",
-                       ts: Int64(Date().timeIntervalSince1970) + 1, inputTokens: 2, outputTokens: 1,
+                       ts: Int64(Date().timeIntervalSince1970), inputTokens: 2, outputTokens: 1,
                        cacheRead: 0, cacheWrite: 0, cost: 0, eventID: "call-2"),
         ]
         XCTAssertTrue(db.insertTurns(turns))
@@ -522,8 +530,8 @@ final class DatabaseTests: XCTestCase {
         db.recountMiscountedUsage(claudePaths: ["/tmp/claude.jsonl"], codexPaths: [],
                                   dshPaths: ["/tmp/dsh.jsonl"])
         XCTAssertEqual(db.setting("usage_recount_v7"), "done")
-        XCTAssertEqual(db.turns(sessionTool: "claude", sessionID: "claude").count, 0,
-                       "the listed transcript's filename is the session that can be rebuilt")
+        XCTAssertEqual(db.turns(sessionTool: "claude", sessionID: "claude").count, 1,
+                       "a missing transcript cannot erase historical usage")
         XCTAssertEqual(db.turns(sessionTool: "claude", sessionID: "s").count, 1,
                        "a session whose log is not in the rescan list stays")
         XCTAssertEqual(db.turns(sessionTool: "codex", sessionID: "s").count, 1)
@@ -531,9 +539,9 @@ final class DatabaseTests: XCTestCase {
                        "a log with no session id is not deleted")
         XCTAssertEqual(db.turns(sessionTool: "omp", sessionID: "s").count, 1)
         XCTAssertEqual(db.turns(sessionTool: "codex", sessionID: "legacy-null").count, 1)
-        XCTAssertEqual(db.scanState("/tmp/claude.jsonl").size, 0)
-        XCTAssertEqual(db.scanState("/tmp/claude.jsonl").mtime, 0)
-        XCTAssertNil(db.scanState("/tmp/claude.jsonl").context)
+        XCTAssertEqual(db.scanState("/tmp/claude.jsonl").size, 20)
+        XCTAssertEqual(db.scanState("/tmp/claude.jsonl").mtime, 20)
+        XCTAssertNotNil(db.scanState("/tmp/claude.jsonl").context)
         XCTAssertEqual(db.scanState("/tmp/dsh.jsonl").size, 8,
                        "an unidentified DeepSeek log keeps its cursor")
 
@@ -615,34 +623,31 @@ final class DatabaseTests: XCTestCase {
         func kept(_ tool: String, _ session: String) {
             XCTAssertEqual(db.turns(sessionTool: tool, sessionID: session).count, 1, "\(tool) \(session)")
         }
-        func rebuilt(_ tool: String, _ session: String) {
-            XCTAssertEqual(db.turns(sessionTool: tool, sessionID: session).count, 0, "\(tool) \(session)")
-        }
         kept("claude", "old-claude")
-        rebuilt("claude", "a_b")
+        kept("claude", "a_b")
         kept("claude", "aXb")
-        rebuilt("claude", "ab")
+        kept("claude", "ab")
         kept("claude", "abcd")
         kept("claude", "gone-parent")
         kept("codex", "old-codex")
-        rebuilt("codex", "context-wins")
+        kept("codex", "context-wins")
         kept("codex", "file-uuid")
-        rebuilt("codex", "filename-only")
+        kept("codex", "filename-only")
         kept("dsh", "old-dsh")
-        rebuilt("dsh", "live-dsh")
+        kept("dsh", "live-dsh")
         kept("dsh", "decoy")
         kept("dsh", "session-decoy")
-        rebuilt("dsh", "context-dsh")
+        kept("dsh", "context-dsh")
         kept("dsh", "header-ignored")
         kept("omp", "s")
 
-        XCTAssertEqual(db.scanState(claudeLive).size, 0)
-        XCTAssertEqual(db.scanState(claudeSub).size, 0)
-        XCTAssertEqual(db.scanState(codexContext).size, 0)
-        XCTAssertEqual(db.scanState(codexName).size, 0)
+        XCTAssertEqual(db.scanState(claudeLive).size, FileScanner.fileStat(claudeLive)?.size)
+        XCTAssertEqual(db.scanState(claudeSub).size, FileScanner.fileStat(claudeSub)?.size)
+        XCTAssertEqual(db.scanState(codexContext).size, FileScanner.fileStat(codexContext)?.size)
+        XCTAssertEqual(db.scanState(codexName).size, FileScanner.fileStat(codexName)?.size)
         XCTAssertEqual(db.scanState(codexMystery).size, 12)
-        XCTAssertEqual(db.scanState(dshHeader).size, 0)
-        XCTAssertEqual(db.scanState(dshContext).size, 0)
+        XCTAssertEqual(db.scanState(dshHeader).size, FileScanner.fileStat(dshHeader)?.size)
+        XCTAssertEqual(db.scanState(dshContext).size, FileScanner.fileStat(dshContext)?.size)
         XCTAssertEqual(db.scanState(dshZstd).size, 14)
 
         db.recountMiscountedUsage(claudePaths: [claudeLive], codexPaths: [codexName], dshPaths: [dshHeader])
@@ -835,7 +840,7 @@ final class DatabaseTests: XCTestCase {
                               inputTokens: input, outputTokens: 1_000, cacheRead: read, cacheWrite: 0,
                               cost: cost, eventID: "\(tool.rawValue):s:\(i)")
         }
-        let models = ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
+        let models = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
                       "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6", "gpt-5.5",
                       "gpt-5.4", "openai/GPT-6.1-Sol"]
         var rows: [TurnRecord] = []
@@ -1000,10 +1005,10 @@ extension DatabaseTests {
         XCTAssertTrue(db.insertTurns([codex, claude]))
         let keyAfterInsert = db.dataVersionKey()
 
-        XCTAssertTrue(db.resetLocalUsage(claudePaths: [],
+        XCTAssertFalse(db.resetLocalUsage(claudePaths: [],
                                          codexPaths: ["/tmp/rollout-2026-01-01T00-00-00-s-codex.jsonl"]))
-        XCTAssertNotEqual(db.dataVersionKey(), keyAfterInsert,
-                          "resetLocalUsage must invalidate the snapshot cache key (DB-1)")
+        XCTAssertEqual(db.dataVersionKey(), keyAfterInsert,
+                       "a failed reset must leave the snapshot intact")
 
         XCTAssertTrue(db.clearAllData())
         XCTAssertNotEqual(db.dataVersionKey(), keyAfterInsert,

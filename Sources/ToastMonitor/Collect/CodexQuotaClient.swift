@@ -145,15 +145,18 @@ final class CodexQuotaClient: ObservableObject {
     @Published private(set) var enabled = false
     private var loadedPreference = false
 
+    let preferenceWriter = QuotaPreferenceWriter()
+
     func setEnabled(_ on: Bool) {
-        guard on != enabled else { return }
-        DispatchQueue.global(qos: .utility).async {
-            _ = Database.shared.setSetting(Self.enabledSettingKey, on ? "1" : nil)
+        guard on != enabled || preferenceWriter.saving || preferenceWriter.error != nil else { return }
+        if !on { applyEnabled(false) }
+        preferenceWriter.save(key: Self.enabledSettingKey, on: on) { [weak self] saved in
+            if saved && on { self?.applyEnabled(true) }
         }
-        applyEnabled(on)
     }
 
     func reloadFromDatabase() {
+        preferenceWriter.invalidate()
         let on = Database.shared.setting(Self.enabledSettingKey) == "1"
         applyEnabled(on)
     }

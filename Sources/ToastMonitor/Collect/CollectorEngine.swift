@@ -63,24 +63,28 @@ final class CollectorEngine: @unchecked Sendable {
         database: Database,
         sourcePaths: [String],
         scan: (any ParserStateStore) -> (turns: [TurnRecord], sessions: [SessionInfo])
-    ) -> (committed: Bool, turns: [TurnRecord], sessions: [SessionInfo], problem: String?, skippedPaths: Set<String>) {
+    ) -> (committed: Bool, turns: [TurnRecord], sessions: [SessionInfo], problem: String?, skippedPaths: Set<String>, changedTurns: Int, changedSessions: Int) {
         let staged = StagedParserStateStore(database: database, sourcePaths: sourcePaths)
         let out = scan(staged)
+        var changed = 0
+        var changedSessions = 0
         let committed = database.inTransaction {
-            staged.validateForCommit()
-                && database.insertTurns(out.turns)
-                && database.upsertSessions(out.sessions)
-                && staged.apply()
+            guard staged.validateForCommit() else { return false }
+            let result = database.insertTurnsCounting(out.turns)
+            changed = result.changed
+            return result.ok && database.upsertSessions(out.sessions, changed: &changedSessions) && staged.apply()
         }
         if committed {
             staged.runPostCommitActions()
         }
-        return (committed, out.turns, out.sessions, staged.problem, staged.skippedSourcePaths)
+        return (committed, out.turns, out.sessions, staged.problem, staged.skippedSourcePaths,
+                committed ? changed : 0, committed ? changedSessions : 0)
     }
 
     private let queue = DispatchQueue(label: "toastmonitor.collector", qos: .utility)
     private var timer: DispatchSourceTimer?
     private var pending = false
+    private var pendingCompletions: [@MainActor @Sendable (ScanReceipt) -> Void] = []
     private var started = false
     private var lastScanStart: CFAbsoluteTime = 0
     private var foreground = false
@@ -236,8 +240,32 @@ final class CollectorEngine: @unchecked Sendable {
         timer = source
     }
 
+    /// Separates non-WAL source paths into readable, existing-but-unreadable,
+    /// and vanished paths so a single rotated or unreadable file does not
+    /// block ingestion of healthy sibling files.
+    static func classifySourcePaths(
+        _ sourcePaths: [String],
+        fileManager: FileManager = .default
+    ) -> (readable: [String], unreadable: [String], missing: [String]) {
+        var readable: [String] = []
+        var unreadable: [String] = []
+        var missing: [String] = []
+        for path in sourcePaths where !path.hasSuffix("-wal") {
+            if !fileManager.fileExists(atPath: path) {
+                missing.append(path)
+            } else if fileManager.isReadableFile(atPath: path) {
+                readable.append(path)
+            } else {
+                unreadable.append(path)
+            }
+        }
+        return (readable, unreadable, missing)
+    }
+
     /// Returns an identity immediately. Forced requests never disappear into
     /// the timer coalescer; their completion belongs to that exact scan.
+    /// Non-forced callers that pass a completion are coalesced into the next
+    /// scan rather than silently dropped.
     @discardableResult
     func scheduleScan(force: Bool = false,
                       completion: (@MainActor @Sendable (ScanReceipt) -> Void)? = nil) -> UUID {
@@ -254,13 +282,18 @@ final class CollectorEngine: @unchecked Sendable {
                 runScan(requestID: requestID, completion: completion)
                 return
             }
+            if let completion {
+                pendingCompletions.append(completion)
+            }
             guard !pending else { return }
             let now = CFAbsoluteTimeGetCurrent()
-            guard now - lastScanStart > 2 else { return }
+            let elapsed = now - lastScanStart
+            guard elapsed > 2 || !pendingCompletions.isEmpty else { return }
+            let delay = elapsed > 2 ? 0.5 : max(0.5, 2.0 - elapsed)
             pending = true
-            queue.asyncAfter(deadline: .now() + 0.5) { [self] in
+            queue.asyncAfter(deadline: .now() + delay) { [self] in
                 pending = false
-                runScan(requestID: requestID, completion: completion)
+                runScan(requestID: requestID, completion: nil)
             }
         }
         return requestID
@@ -270,13 +303,19 @@ final class CollectorEngine: @unchecked Sendable {
                  completion: (@MainActor @Sendable (ScanReceipt) -> Void)? = nil) {
         dispatchPrecondition(condition: .onQueue(queue))
         let startedAt = Date()
+        let queuedCompletions = pendingCompletions
+        pendingCompletions.removeAll()
+        let notifyCompletions: (ScanReceipt) -> Void = { receipt in
+            Task { @MainActor in
+                completion?(receipt)
+                for queued in queuedCompletions { queued(receipt) }
+            }
+        }
         if Database.shared.openProblem != nil {
             let receipt = ScanReceipt(requestID: requestID, startedAt: startedAt,
                                       finishedAt: Date(), turns: 0,
                                       sessions: 0, failedSources: ["database"])
-            Task { @MainActor in
-                completion?(receipt)
-            }
+            notifyCompletions(receipt)
             return
         }
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -286,16 +325,57 @@ final class CollectorEngine: @unchecked Sendable {
         var sessionCount = 0
         var failedSources: [String] = []
 
-        func ingest(_ source: String, preflight: () -> Bool,
+        func ingest(_ source: String, root: String? = nil, preflight: () -> Bool,
                     sourcePaths: [String],
                     scan: (any ParserStateStore) -> (turns: [TurnRecord], sessions: [SessionInfo]),
                     signaturePath: String? = nil, signaturePaths: [String] = []) {
             let sourceStart = CFAbsoluteTimeGetCurrent()
             if sourceRetry.isWaiting(source) { return }
-            guard preflight() else {
-                let duration = (CFAbsoluteTimeGetCurrent() - sourceStart) * 1000
+            let fm = FileManager.default
+            let empty = sourcePaths.isEmpty || (sourcePaths.count <= 2
+                && !sourcePaths.contains(where: { fm.fileExists(atPath: $0) }))
+            if empty {
+                if let root, fm.fileExists(atPath: root), !fm.isReadableFile(atPath: root) {
+                    failedSources.append(source)
+                    Task { @MainActor in
+                        SourceHealthHub.shared.record(tool: source, rows: 0, failed: 1,
+                                                      durationMs: 0, error: "Cannot read source directory")
+                    }
+                } else {
+                    Task { @MainActor in SourceHealthHub.shared.recordMissing(tool: source) }
+                }
+                return
+            }
+            let classified = Self.classifySourcePaths(sourcePaths, fileManager: fm)
+            let unreadableSet = Set(classified.unreadable)
+            if classified.readable.isEmpty && !classified.unreadable.isEmpty {
+                failedSources.append(source)
                 Task { @MainActor in
-                    SourceHealthHub.shared.recordIdle(tool: source, durationMs: duration)
+                    SourceHealthHub.shared.record(tool: source, rows: 0,
+                                                  failed: classified.unreadable.count,
+                                                  durationMs: 0, error: "Cannot read source file")
+                }
+                return
+            }
+            if classified.readable.isEmpty && classified.unreadable.isEmpty {
+                Task { @MainActor in SourceHealthHub.shared.recordMissing(tool: source) }
+                return
+            }
+            let changed = preflight()
+            guard changed else {
+                let duration = (CFAbsoluteTimeGetCurrent() - sourceStart) * 1000
+                if !unreadableSet.isEmpty {
+                    failedSources.append(source)
+                    Task { @MainActor in
+                        SourceHealthHub.shared.record(tool: source, rows: 0,
+                                                      failed: unreadableSet.count,
+                                                      durationMs: duration,
+                                                      error: "Some source files could not be read")
+                    }
+                } else {
+                    Task { @MainActor in
+                        SourceHealthHub.shared.recordIdle(tool: source, durationMs: duration)
+                    }
                 }
                 return
             }
@@ -309,8 +389,8 @@ final class CollectorEngine: @unchecked Sendable {
             let prepared = Self.prepareAndCommit(database: .shared,
                                                  sourcePaths: sourcePaths,
                                                  scan: scan)
-            let turnRows = prepared.turns.count
-            let sessionRows = prepared.sessions.count
+            let turnRows = prepared.changedTurns
+            let sessionRows = prepared.changedSessions
             let duration = (CFAbsoluteTimeGetCurrent() - sourceStart) * 1000
             if let problem = prepared.problem {
                 failedSources.append(source)
@@ -334,8 +414,20 @@ final class CollectorEngine: @unchecked Sendable {
             }
             sourceRetry.succeeded(source)
             notePartialTails(sourcePaths.filter { $0.hasSuffix(".jsonl") || $0.hasSuffix(".zstd") })
-            for (path, signature) in preScanSignatures where !prepared.skippedPaths.contains(path) {
+            let allSkipped = prepared.skippedPaths.union(unreadableSet)
+            for (path, signature) in preScanSignatures where !allSkipped.contains(path) {
                 sourceSignatures[path] = signature
+            }
+            let skipped = allSkipped.filter { fm.fileExists(atPath: $0) }.count
+            if skipped > 0 {
+                failedSources.append(source)
+                Task { @MainActor in
+                    SourceHealthHub.shared.record(tool: source, rows: turnRows, failed: skipped,
+                                                  durationMs: duration, error: "Some source files could not be read")
+                }
+                turnCount += turnRows
+                sessionCount += sessionRows
+                return
             }
             if turnRows == 0 && sessionRows == 0 {
                 Task { @MainActor in
@@ -367,14 +459,14 @@ final class CollectorEngine: @unchecked Sendable {
         Database.shared.replayClaudeForCacheSplit(paths: claudeFiles)
 
         if !ToolKind.claude.sourceIsRemote {
-            ingest("claude", preflight: { self.fileSourcesChanged(claudeFiles) },
+            ingest("claude", root: ClaudeCodeParser.root, preflight: { self.fileSourcesChanged(claudeFiles) },
                    sourcePaths: claudeFiles) { state in
                 ClaudeCodeParser.scan(knownPaths: claudeFiles, database: state)
             }
         }
 
         if !ToolKind.codex.sourceIsRemote {
-            ingest("codex", preflight: { self.fileSourcesChanged(codexFiles) },
+            ingest("codex", root: CodexParser.sessionsRoot, preflight: { self.fileSourcesChanged(codexFiles) },
                    sourcePaths: codexFiles) { state in
                 CodexParser.scan(files: codexFiles, database: state)
             }
@@ -388,19 +480,19 @@ final class CollectorEngine: @unchecked Sendable {
 
         let hermesDBs = HermesParser.dbPaths
         if !ToolKind.hermes.sourceIsRemote {
-            ingest("hermes", preflight: { hermesDBs.contains { self.sourceChanged($0) } },
+            ingest("hermes", root: HermesParser.home, preflight: { hermesDBs.contains { self.sourceChanged($0) } },
                    sourcePaths: hermesDBs.flatMap { [$0, $0 + "-wal"] },
                    scan: { HermesParser.scan(database: $0) }, signaturePaths: hermesDBs)
         }
         let ompFiles = FileScanner.listFiles(OmpParser.root, maxDepth: 3)
             .filter { $0.hasSuffix(".jsonl") }
-        ingest("omp", preflight: { self.fileSourcesChanged(ompFiles) },
+        ingest("omp", root: OmpParser.root, preflight: { self.fileSourcesChanged(ompFiles) },
                sourcePaths: ompFiles) { state in
             OmpParser.scan(knownPaths: ompFiles, database: state)
         }
 
         let antigravityDBs = AntigravityParser.conversationPaths()
-        ingest("antigravity", preflight: {
+        ingest("antigravity", root: AntigravityParser.conversationsDir, preflight: {
                    antigravityDBs.contains { self.sourceChanged($0) }
                        || self.sourceChanged(AntigravityParser.summariesPath)
                },
@@ -410,7 +502,7 @@ final class CollectorEngine: @unchecked Sendable {
 
         // Antigravity on another computer, pulled over SSH into a mirror.
         AntigravityRemoteSync.shared.maybeSync()
-        if let mirror = AntigravityRemoteSync.shared.readyMirror {
+        AntigravityRemoteSync.shared.withReadyMirror { mirror in
             let mirrorDBs = AntigravityParser.conversationPaths(in: mirror.root)
             let mirrorSummaries = AntigravityParser.summariesPath(in: mirror.root)
             ingest("antigravity-ssh", preflight: {
@@ -428,7 +520,7 @@ final class CollectorEngine: @unchecked Sendable {
         switch DSHParser.resolveMode() {
         case .log:
             let dshFiles = dshLogFiles
-            ingest("dsh", preflight: { self.fileSourcesChanged(dshFiles) },
+            ingest("dsh", root: DSHParser.sessionsRoot, preflight: { self.fileSourcesChanged(dshFiles) },
                    sourcePaths: dshFiles) { state in
                 DSHParser.scanLogs(knownPaths: dshFiles, database: state)
             }
@@ -469,6 +561,7 @@ final class CollectorEngine: @unchecked Sendable {
         Task { @MainActor in
             NotificationCenter.default.post(name: Self.didCollect, object: receipt)
             completion?(receipt)
+            for queued in queuedCompletions { queued(receipt) }
         }
     }
 }

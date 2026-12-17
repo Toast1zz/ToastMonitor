@@ -14,6 +14,7 @@ struct SessionsView: View {
     @Environment(\.dashboardActiveTab) private var activeTab
     @State private var rows: [Database.SessionRow] = []
     @State private var dayGroups: [SessionDayGroup] = []
+    @State private var loadedQuery = ""
     @State private var selectedTool = "all"
     @State private var searchText = ""
     @State private var sortOrder: SortOrder = .newest
@@ -67,7 +68,11 @@ struct SessionsView: View {
     }
 
     private var filteredDayGroups: [SessionDayGroup] {
-        if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Reuse precomputed groups whenever the DB already filtered by the
+        // current search query (or when search is empty), avoiding redundant
+        // Calendar/DateFormatter grouping in `body`.
+        if query.isEmpty || query == loadedQuery {
             return dayGroups
         }
         return SessionDayGroup.groups(filteredRows)
@@ -184,7 +189,11 @@ struct SessionsView: View {
             limit = Self.pageSize
             load()
         }
-        .onChange(of: searchText) { _ in
+        .task(id: searchText) {
+            let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed != loadedQuery else { return }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
             limit = Self.pageSize
             load()
         }
@@ -298,11 +307,12 @@ struct SessionsView: View {
         needsReload = false
         loading = true
         let tool = selectedTool == "all" ? nil : ToolKind(rawValue: selectedTool)
-        let query = searchText
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let sort = dbSortOrder
         UsageQueryService.shared.loadSessions(tool: tool, search: query, sort: sort, limit: limit) { sessions, count in
             guard generation == loadGeneration else { return }
             rows = sessions
+            loadedQuery = query
             dayGroups = SessionDayGroup.groups(sessions)
             total = count
             loading = false

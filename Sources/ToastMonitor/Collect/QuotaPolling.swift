@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 
 enum MonotonicClock {
@@ -120,5 +121,48 @@ final class ForegroundPoller {
         tick = nil
         onWake = nil
         foreground = false
+    }
+}
+
+
+/// Serialize preference changes and discard superseded completions, including
+/// completions from a store that has since been restored.
+@MainActor
+final class QuotaPreferenceWriter: ObservableObject {
+    private var revision = 0
+    @Published private(set) var saving = false
+    @Published private(set) var error: String?
+    private(set) var requested = false
+
+    func invalidate() {
+        revision &+= 1
+        saving = false
+        error = nil
+    }
+
+    func save(key: String, on: Bool, defaultOn: Bool = false, database: Database = .shared,
+              completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        revision &+= 1
+        requested = on
+        saving = true
+        error = nil
+        let ticket = revision
+        let scope = database.cacheScopeID
+        let value: String? = on == defaultOn ? nil : (on ? "1" : "0")
+        SettingsWriteQueue.shared.async { [weak self] in
+            let saved = database.inTransaction {
+                database.cacheScopeID == scope && database.setSetting(key, value)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.revision == ticket else { return }
+                self.saving = false
+                guard database.cacheScopeID == scope else { return }
+                if !saved {
+                    self.error = on ? "Could not save. Quota reading stayed off."
+                        : "Stopped for this session. Could not save. Retry before restarting."
+                }
+                completion(saved)
+            }
+        }
     }
 }

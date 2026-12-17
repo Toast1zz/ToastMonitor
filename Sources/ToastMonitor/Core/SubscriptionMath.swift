@@ -19,6 +19,14 @@ enum SubscriptionMath {
             .max { ($0.startDate, $0.id) < ($1.startDate, $1.id) }
     }
 
+    /// Older stores may have a display name but no billing start date.
+    /// An active dated subscription always wins over an undated label.
+    static func recordedName(_ plan: String, in subscriptions: [Database.Subscription], now: Date) -> String? {
+        activeSubscription(in: subscriptions, matching: [plan], now: now)?.name
+            ?? subscriptions.last { $0.plan == plan && $0.startDate == 0
+                && ($0.endDate == 0 || Double($0.endDate) > now.timeIntervalSince1970) }?.name
+    }
+
     static func activeCodexSubscription(in subscriptions: [Database.Subscription],
                                         now: Date = Date()) -> Database.Subscription? {
         activeSubscription(in: subscriptions, matching: ["openai", "codex"], now: now)

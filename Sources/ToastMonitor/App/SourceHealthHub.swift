@@ -6,6 +6,7 @@ struct SourceHealth: Identifiable, Equatable {
     let tool: String
     var mode: String          // "local" | "remote"
     var lastScan: Int64 = 0
+    var missing = false
     var lastRows: Int = 0
     var failedRows: Int = 0
     var durationMs: Double = 0
@@ -41,6 +42,7 @@ final class SourceHealthHub: ObservableObject {
     func record(tool: String, rows: Int, failed: Int, durationMs: Double, error: String?) {
         var h = sources.first { $0.tool == tool }
             ?? SourceHealth(tool: tool, mode: (ToolKind(rawValue: tool)?.sourceIsRemote ?? false) ? "remote" : "local")
+        h.missing = false
         h.lastScan = Int64(Date().timeIntervalSince1970)
         h.lastRows = rows
         h.failedRows = failed
@@ -52,6 +54,13 @@ final class SourceHealthHub: ObservableObject {
         } else {
             sources.append(h)
         }
+    }
+
+    func recordMissing(tool: String) {
+        let next = SourceHealth(tool: tool, mode: "local", missing: true)
+        if let index = sources.firstIndex(where: { $0.tool == tool }) {
+            if sources[index] != next { sources[index] = next }
+        } else { sources.append(next) }
     }
 
     /// Drop the remote feed and any remote-mode records once remote ingestion
@@ -74,6 +83,7 @@ final class SourceHealthHub: ObservableObject {
         }
         var h = sources.first { $0.tool == tool }
             ?? SourceHealth(tool: tool, mode: mode)
+        h.missing = false
         h.lastScan = Int64(Date().timeIntervalSince1970)
         h.lastRows = 0
         h.failedRows = 0

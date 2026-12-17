@@ -35,3 +35,18 @@ final class ModelProviderTests: XCTestCase {
         }
     }
 }
+
+extension ModelProviderTests {
+    @MainActor
+    func testChatGPTQuotaAndAstraShareProviderColor() {
+        let name = ModelName.display("gpt-6.3-astra")
+        let colors = TMDesign.modelColors(for: [name])
+        XCTAssertEqual(colors[name], TMDesign.openAI)
+        for plan in ["openai", "chatgpt", "codex"] {
+            XCTAssertEqual(SubscriptionSettingsSection.planColor(plan), colors[name])
+        }
+        for percent in [5.0, 33.0] {
+            XCTAssertEqual(DashUsageBar.semanticTint(usedPercent: percent, base: TMDesign.openAI), colors[name])
+        }
+    }
+}

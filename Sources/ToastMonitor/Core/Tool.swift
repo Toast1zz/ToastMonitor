@@ -78,7 +78,10 @@ enum ToolKind: String, CaseIterable, Identifiable {
     @discardableResult
     func setSource(remote: Bool) -> Bool {
         guard !remote || supportsRemoteSource else { return false }
-        return Database.shared.setSetting(sourceKey, remote ? "remote" : "local")
+        return Database.shared.inTransaction {
+            Database.shared.setSetting(sourceKey, remote ? "remote" : "local")
+                && Database.shared.setSetting("feed_revision", UUID().uuidString)
+        }
     }
 
     var sourceKey: String { "src_\(rawValue)" }

@@ -33,27 +33,58 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
     @Published private(set) var status = SyncStatus()
 
     private let queue = DispatchQueue(label: "toastmonitor.remote", qos: .utility)
+    private let database: Database
     private let session: URLSession
     /// Retained: URLSession keeps its delegate weakly.
     private let redirectBlocker = NoRedirectDelegate()
     private var lastPoll: Int64 = 0
-    private var timer: Timer?
+    @MainActor private var timer: Timer?
     private var inFlight = false
-    private var started = false
+    private var waiters: [@MainActor @Sendable () -> Void] = []
+    private struct Configuration: Equatable {
+        let url: String
+        let revision: String?
+        let scope: UInt64
+        let sources: Set<ToolKind>
 
-    private init() {
+        init(_ db: Database) {
+            url = db.setting("remote_feed_url") ?? ""
+            revision = db.setting("feed_revision")
+            scope = db.cacheScopeID
+            sources = Set(ToolKind.allCases.filter {
+                $0.supportsRemoteSource && db.setting($0.sourceKey) == "remote"
+            })
+        }
+    }
+    @MainActor private var started = false
+
+    private convenience init() {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 30
-        session = URLSession(configuration: configuration,
-                             delegate: redirectBlocker, delegateQueue: nil)
-        observeForeground()
+        self.init(forTestingWithConfiguration: configuration, database: .shared, observeNotifications: true)
     }
 
-    private var popoverVisible = false
-    private var dashboardVisible = false
-    private var foreground = false
+    init(forTestingWithConfiguration configuration: URLSessionConfiguration,
+         database: Database = .shared,
+         observeNotifications: Bool = false) {
+        self.database = database
+        session = URLSession(configuration: configuration,
+                             delegate: redirectBlocker, delegateQueue: nil)
+        if observeNotifications {
+            observeForeground()
+        }
+    }
 
+    deinit {
+        session.invalidateAndCancel()
+    }
+
+    @MainActor private var popoverVisible = false
+    @MainActor private var dashboardVisible = false
+    @MainActor private var foreground = false
+
+    @MainActor
     private func updateForeground() {
         let fg = popoverVisible || dashboardVisible
         guard fg != foreground else { return }
@@ -70,14 +101,16 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
     private func observeForeground() {
         for name in [TMNotifications.popoverVisibility, TMNotifications.dashboardVisibility] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-                guard let self else { return }
                 let visible = (note.object as? Bool) ?? false
-                if name == TMNotifications.popoverVisibility {
-                    self.popoverVisible = visible
-                } else {
-                    self.dashboardVisible = visible
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if name == TMNotifications.popoverVisibility {
+                        self.popoverVisible = visible
+                    } else {
+                        self.dashboardVisible = visible
+                    }
+                    self.updateForeground()
                 }
-                self.updateForeground()
             }
         }
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -94,19 +127,27 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
     /// Remote ingestion is opt-in. A local Mac installation therefore stays
     /// fully usable without a Tailscale/VPS connection.
     private var remoteSourcesEnabled: Bool {
-        ToolKind.allCases.contains { $0 != .openrouter && $0.sourceIsRemote }
+        ToolKind.allCases.contains {
+            $0 != .openrouter && $0.supportsRemoteSource && database.setting($0.sourceKey) == "remote"
+        }
     }
 
     var feedURL: String {
-        Database.shared.setting("remote_feed_url") ?? ""
+        database.setting("remote_feed_url") ?? ""
     }
 
     @discardableResult
-    func provision(url: String?) -> Bool {
+    func provision(url: String?, database: Database = .shared) -> Bool {
         // Empty value clears the remote feed (back to local sources); not an error.
         let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if trimmed.isEmpty {
-            return Database.shared.setSetting("remote_feed_url", nil)
+            return database.inTransaction {
+                for tool in ToolKind.allCases where tool.supportsRemoteSource {
+                    guard database.setSetting(tool.sourceKey, nil) else { return false }
+                }
+                return database.setSetting("remote_feed_url", nil)
+                    && database.setSetting("feed_revision", UUID().uuidString)
+            }
         }
         guard trimmed.count <= Self.maxFeedURLLength,
               trimmed.rangeOfCharacter(from: .controlCharacters) == nil,
@@ -114,15 +155,20 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
               parsed.user == nil,
               parsed.password == nil,
               Self.isAllowedFeedURL(parsed) else { return false }
-        return Database.shared.setSetting("remote_feed_url", parsed.absoluteString)
+        return database.inTransaction {
+            database.setSetting("remote_feed_url", parsed.absoluteString)
+                && database.setSetting("feed_revision", UUID().uuidString)
+        }
     }
 
+    @MainActor
     func start() {
         guard !started else { return }
         started = true
         updateForeground()
     }
 
+    @MainActor
     func reloadConfiguration() {
         guard started else { return }
         if !remoteSourcesEnabled {
@@ -137,6 +183,7 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
         }
     }
 
+    @MainActor
     private func startTimer() {
         timer?.invalidate()
         let t = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
@@ -228,22 +275,26 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
 
     /// The poll body. Runs on the serial queue only (see `poll`).
     private func pollEnqueued(completion: (@MainActor @Sendable () -> Void)?) {
-        let finish: @Sendable () -> Void = {
-            guard let completion else { return }
-            Task { @MainActor in completion() }
+        if let completion { waiters.append(completion) }
+        guard !inFlight else { return }
+        let finish: @Sendable () -> Void = { [self] in
+            let callbacks = waiters
+            waiters.removeAll()
+            // Status publication uses the same FIFO main queue.
+            DispatchQueue.main.async { for callback in callbacks { callback() } }
         }
+        let config = Configuration(database)
         guard remoteSourcesEnabled else {
             clearRemoteHealth()
             finish()
             return
         }
-        guard !inFlight else { finish(); return }
         inFlight = true
         lastPoll = Int64(Date().timeIntervalSince1970)
 
-        guard feedURL.count <= Self.maxFeedURLLength,
-              feedURL.rangeOfCharacter(from: .controlCharacters) == nil,
-              let url = URL(string: feedURL),
+        guard config.url.count <= Self.maxFeedURLLength,
+              config.url.rangeOfCharacter(from: .controlCharacters) == nil,
+              let url = URL(string: config.url),
               Self.isAllowedFeedURL(url) else {
             inFlight = false
             publishStatus { $0.error = "Feed URL invalid or unsafe (HTTPS or private range only)" }
@@ -260,8 +311,16 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
             // not a nested queue.async inside pollEnqueued's own closure (it
             // runs later, off the queue), so there is no deadlock.
             self.queue.async {
-                defer { self.inFlight = false }
-                defer { finish() }
+                guard Configuration(self.database) == config else {
+                    self.inFlight = false
+                    self.pollEnqueued(completion: nil)
+                    return
+                }
+                defer {
+                    self.inFlight = false
+                    if Configuration(self.database) == config { finish() }
+                    else { self.pollEnqueued(completion: nil) }
+                }
                 if let err {
                     self.publishStatus { $0.error = err.localizedDescription }
                     return
@@ -298,7 +357,7 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
                     self.publishStatus { $0.error = "Failed to parse response" }
                     return
                 }
-                self.importFeed(obj)
+                self.importFeed(obj, database: self.database, configuration: config)
             }
         }.resume()
     }
@@ -327,6 +386,10 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
         }
     }
     func importFeed(_ result: [String: Any], database: Database = .shared) {
+        importFeed(result, database: database, configuration: Configuration(database))
+    }
+
+    private func importFeed(_ result: [String: Any], database: Database, configuration: Configuration) {
         guard let rows = result["rows"] as? [[String: Any]],
               rows.count <= Self.maxFeedRows else {
             publishStatus { $0.error = "Feed format invalid or too many rows" }
@@ -336,7 +399,7 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
             publishStatus { $0.error = "Unsupported feed schema v\(schema)" }
             return
         }
-        let sourceDigest = SHA256.hash(data: Data(feedURL.utf8))
+        let sourceDigest = SHA256.hash(data: Data(configuration.url.utf8))
             .prefix(8).map { String(format: "%02x", $0) }.joined()
         let sourceInstance = "remote:\(sourceDigest)"
 
@@ -670,7 +733,7 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
         var insertedTurnCount = 0
         var importedByTool: [String: Int] = [:]
         let ok = database.inTransaction {
-            guard staged.validateForCommit() else { return false }
+            guard Configuration(database) == configuration, staged.validateForCommit() else { return false }
             let insertResult = database.insertTurnsCounting(turns)
             guard insertResult.ok else { return false }
             insertedTurnCount = insertResult.changed
@@ -678,6 +741,7 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
             guard database.upsertSessions(Array(sessions.values)), staged.apply() else { return false }
             return true
         }
+        guard Configuration(database) == configuration else { return }
         guard ok else {
             publishStatus { $0.error = "Import transaction failed, watermark not advanced" }
             return

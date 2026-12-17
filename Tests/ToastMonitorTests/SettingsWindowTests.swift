@@ -35,3 +35,32 @@ final class SettingsWindowTests: XCTestCase {
         reopenedWindow?.close()
     }
 }
+
+import SwiftUI
+
+extension SettingsWindowTests {
+    func testShortSourcesPaneScrollsAndAcceptsKeyboardFocus() throws {
+        _ = NSApplication.shared
+        let host = NSHostingView(rootView: SettingsPaneView(pane: .sources, viewportHeight: 260))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 260),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        func descend(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(descend) }
+        let scroll = try XCTUnwrap(descend(host).compactMap { $0 as? NSScrollView }.first {
+            ($0.documentView?.bounds.height ?? 0) > $0.contentSize.height
+        })
+        let doc = try XCTUnwrap(scroll.documentView)
+        let start = scroll.contentView.bounds.origin.y
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: doc.isFlipped ? doc.bounds.height - scroll.contentSize.height : 0))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        XCTAssertNotEqual(scroll.contentView.bounds.origin.y, start)
+        let fields = descend(host).compactMap { $0 as? NSTextField }.filter { $0.isEditable }
+        let field = try XCTUnwrap(fields.last)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        XCTAssertNotNil(field.currentEditor())
+        window.makeFirstResponder(nil)
+    }
+}

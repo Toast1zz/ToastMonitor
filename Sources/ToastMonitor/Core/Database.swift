@@ -255,7 +255,7 @@ final class Database: @unchecked Sendable {
         seriesLock.unlock()
     }
 
-    private func openLocked(_ path: String) {
+    private func openLocked(_ path: String, verifyRollup: Bool = false) {
         startupHadError = false
         scanStatesCache = nil
         totalsCache = nil
@@ -346,7 +346,7 @@ final class Database: @unchecked Sendable {
         _ = relabelOmpProviderCostsLocked()
         // Last: every migration above may rebuild or rewrite `turns`, and a
         // restored file may carry a stale rollup. Install, then verify.
-        ensureRollup()
+        ensureRollup(forceVerify: verifyRollup)
         openProblem = usabilityProblem()
     }
 
@@ -439,7 +439,7 @@ final class Database: @unchecked Sendable {
             NSLog("[ToastMonitor] store replacement failed: %@", error.localizedDescription)
             return false
         }
-        openLocked(dbPath)
+        openLocked(dbPath, verifyRollup: true)
         bumpDataVersion()
         return openProblem == nil
     }
@@ -1135,7 +1135,7 @@ final class Database: @unchecked Sendable {
     }
 
     @discardableResult
-    func insertTurnsCounting(_ turns: [TurnRecord]) -> (ok: Bool, changed: Int, changedByTool: [String: Int]) {
+    func insertTurnsCounting(_ turns: [TurnRecord], replay: Bool = false) -> (ok: Bool, changed: Int, changedByTool: [String: Int]) {
         lock.lock(); defer { lock.unlock() }
         guard !turns.isEmpty else { return (true, 0, [:]) }
         guard let db else { return (false, 0, [:]) }
@@ -1297,7 +1297,7 @@ final class Database: @unchecked Sendable {
         var anyExistingModified = false
         for t in turns {
             let eid = t.eventID ?? "derived:\(t.tool.rawValue):\(t.sessionID):\(t.ts):\(t.inputTokens):\(t.outputTokens):\(t.cacheRead):\(t.cacheWrite):\(t.model ?? "")"
-            let stmt: OpaquePointer? = switch t.usageMerge {
+            let stmt: OpaquePointer? = switch replay ? .replace : t.usageMerge {
             case .ignore: insertStmt
             case .keepGreater: greaterStmt
             case .replace: replaceStmt
@@ -1311,7 +1311,7 @@ final class Database: @unchecked Sendable {
                 if c > 0 {
                     changedCount += c
                     changedByTool[t.tool.rawValue, default: 0] += c
-                    if t.usageMerge != .ignore {
+                    if replay || t.usageMerge != .ignore {
                         anyExistingModified = true
                     }
                 }
@@ -1432,6 +1432,12 @@ final class Database: @unchecked Sendable {
 
     @discardableResult
     func upsertSessions(_ sessions: [SessionInfo]) -> Bool {
+        var changed = 0
+        return upsertSessions(sessions, changed: &changed)
+    }
+
+    func upsertSessions(_ sessions: [SessionInfo], changed: inout Int) -> Bool {
+        changed = 0
         lock.lock(); defer { lock.unlock() }
         guard !sessions.isEmpty else { return true }
         guard let db else { return false }
@@ -1452,7 +1458,12 @@ final class Database: @unchecked Sendable {
             WHEN excluded.created=0 THEN sessions.created
             ELSE MIN(sessions.created, excluded.created)
           END,
-          updated=MAX(sessions.updated, excluded.updated);
+          updated=MAX(sessions.updated, excluded.updated)
+        WHERE (NULLIF(excluded.title, '') IS NOT NULL AND excluded.title IS NOT sessions.title)
+           OR (NULLIF(excluded.project, '') IS NOT NULL AND excluded.project IS NOT sessions.project)
+           OR (NULLIF(excluded.model, '') IS NOT NULL AND excluded.model IS NOT sessions.model)
+           OR (excluded.created > 0 AND (sessions.created = 0 OR excluded.created < sessions.created))
+           OR excluded.updated > sessions.updated;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             if !inTx { rollbackOrPoison() }
@@ -1474,10 +1485,11 @@ final class Database: @unchecked Sendable {
                 NSLog("[ToastMonitor] upsertSessions failed rc=%d", rc)
                 ok = false
                 markTransactionWriteFailure()
-            }
+            } else { changed += Int(sqlite3_changes(db)) }
             sqlite3_reset(stmt)
         }
         sqlite3_finalize(stmt)
+        if ok && changed > 0 { bumpDataVersion() }
         if !inTx {
             if ok {
                 if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK { ok = false; rollbackOrPoison() }
@@ -1609,63 +1621,115 @@ final class Database: @unchecked Sendable {
         return true
     }
 
-    /// One-shot rebuild after the v7 counting fixes. Source logs are never
-    /// deleted, and neither is history whose log is already gone. Only a
-    /// session identified from a file that is still on disk is removed, by
-    /// an exact `tool:session:` range (session ids can contain LIKE
-    /// wildcards). The following scan rebuilds those rows. Claude cursors
-    /// reset for every listed file, including subagent transcripts, because
-    /// a rescan keeps the greater usage. Codex and DeepSeek Harness cursors
-    /// reset only when the session id is known: resetting an unidentified
-    /// file would replay it without deleting the old rows. Empty lists still
-    /// mark the migration done. NULL event ids and every other prefix stay.
-    func recountMiscountedUsage(claudePaths: [String], codexPaths: [String], dshPaths: [String]) {
-        lock.lock(); defer { lock.unlock() }
-        guard let db, setting("usage_recount_v7") == "pending" else { return }
-        let claudeSessions = Set(claudePaths.compactMap { ClaudeCodeParser.recountSessionID(path: $0) })
-        var codexSessions = Set<String>()
-        var codexReset: [String] = []
-        for path in codexPaths {
-            guard let sid = CodexParser.recountSessionID(path: path, context: scanState(path).context) else { continue }
-            codexSessions.insert(sid)
-            codexReset.append(path)
+    /// Deletes `legacy-derived:<tool>:<session>:` rows only for sessions whose
+    /// logs just produced replacement rows in `replayUsage`. Caller holds `lock`
+    /// and an open transaction.
+    private func deleteLegacyDerivedTurns(for sessions: Set<String>) -> Bool {
+        guard let db, !sessions.isEmpty else { return true }
+        var stmt: OpaquePointer?
+        let sql = """
+        DELETE FROM turns
+        WHERE tool = ? AND event_id >= ? AND event_id < ?;
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            markTransactionWriteFailure()
+            return false
         }
-        var dshSessions = Set<String>()
-        var dshReset: [String] = []
-        for path in dshPaths {
-            guard let sid = DSHParser.recountSessionID(path: path, context: scanState(path).context) else { continue }
-            dshSessions.insert(sid)
-            dshReset.append(path)
-        }
-        guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else { return }
-        var ok = deleteRecountedSessions(tool: "claude", prefix: "claude:", sessionIDs: claudeSessions)
-            && deleteRecountedSessions(tool: "codex", prefix: "codex:", sessionIDs: codexSessions)
-            && deleteRecountedSessions(tool: "dsh", prefix: "dsh-log:", sessionIDs: dshSessions)
-        if ok {
-            for path in claudePaths + codexReset + dshReset
-                where !setScanState(path, size: 0, mtime: 0, identity: 0, context: nil) {
-                ok = false
-                break
+        defer { sqlite3_finalize(stmt) }
+        for pair in sessions {
+            let parts = pair.split(separator: "|", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let tool = String(parts[0])
+            let sid = String(parts[1])
+            guard !sid.isEmpty, !sid.contains(":"), !sid.contains(";") else { continue }
+            let lower = "legacy-derived:\(tool):\(sid):"
+            let upper = "legacy-derived:\(tool):\(sid);"
+            sqlite3_bind_text(stmt, 1, (tool as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, (lower as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, (upper as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            if sqlite3_step(stmt) != SQLITE_DONE {
+                markTransactionWriteFailure()
+                return false
             }
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
         }
-        if ok {
-            var stmt: OpaquePointer?
-            let sql = "INSERT INTO settings (k, v) VALUES ('usage_recount_v7', 'done') ON CONFLICT(k) DO UPDATE SET v=excluded.v;"
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK || sqlite3_step(stmt) != SQLITE_DONE {
-                ok = false
+        return true
+    }
+
+    /// Parse before opening the transaction. Replace only events the logs
+    /// actually reproduce. A filename never authorizes deleting a session.
+    private func replayUsage(claude: [String], codex: [String], dsh: [String], migration: Bool) -> Bool {
+        let paths = claude + codex + dsh
+        let priorStates = scanStates()
+        let staged = StagedParserStateStore(database: self, sourcePaths: [], replay: true)
+        if migration && staged.setting("usage_recount_v7") != "pending" { return true }
+        for tool in [ToolKind.claude, .codex, .dsh] { _ = staged.setting(tool.sourceKey) }
+        var turns: [TurnRecord] = []
+        var sessions: [SessionInfo] = []
+        func add(_ batch: (turns: [TurnRecord], sessions: [SessionInfo])) {
+            turns += batch.turns
+            sessions += batch.sessions
+        }
+        if !claude.isEmpty { add(ClaudeCodeParser.scan(knownPaths: claude, database: staged)) }
+        if !codex.isEmpty { add(CodexParser.scan(files: codex, database: staged)) }
+        if !dsh.isEmpty { add(DSHParser.scanLogs(knownPaths: dsh, database: staged)) }
+        guard staged.problem == nil, staged.skippedSourcePaths.isEmpty else { return false }
+        if !migration {
+            // Do not acknowledge a partial or truncated manual replay. The
+            // original cursors and counts remain available for a later retry.
+            guard !turns.isEmpty, paths.allSatisfy({ path in
+                guard let stat = FileScanner.fileStat(path) else { return false }
+                if let prior = priorStates[path], prior.size > 0, stat.size < prior.size {
+                    return false
+                }
+                let state = staged.scanState(path)
+                return state.size == stat.size && state.identity == stat.identity
+            }) else { return false }
+        }
+        let replayedSessions = Set(turns.map { "\($0.tool.rawValue)|\($0.sessionID)" })
+        let committed = inTransaction {
+            guard staged.validateForCommit() else { return false }
+            if !migration {
+                let preview = previewLocalRebuild(claudePaths: claude, codexPaths: codex)
+                guard let db else { return false }
+                let targets = rebuildTargets(claudePaths: claude, codexPaths: codex)
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, "SELECT DISTINCT tool, session_id FROM turns WHERE tool IN ('claude','codex') AND source_instance='local' AND (event_id LIKE 'claude:%' OR event_id LIKE 'codex:%' OR event_id LIKE 'legacy-derived:claude:%' OR event_id LIKE 'legacy-derived:codex:%');", -1, &stmt, nil) == SQLITE_OK else { return false }
+                defer { sqlite3_finalize(stmt) }
+                var rc = sqlite3_step(stmt)
+                var matchedSessions = 0
+                while rc == SQLITE_ROW {
+                    let tool = SQLiteText.column(stmt, 0) ?? ""
+                    let sid = SQLiteText.column(stmt, 1) ?? ""
+                    let targetsForTool = tool == "claude" ? targets.claude : targets.codex
+                    if targetsForTool.contains(sid) {
+                        guard replayedSessions.contains("\(tool)|\(sid)") else { return false }
+                        matchedSessions += 1
+                    }
+                    rc = sqlite3_step(stmt)
+                }
+                guard rc == SQLITE_DONE, matchedSessions > 0 || preview.turns == 0 else { return false }
             }
-            sqlite3_finalize(stmt)
-        }
-        if ok && sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
+            guard insertTurnsCounting(turns, replay: true).ok,
+                  deleteLegacyDerivedTurns(for: replayedSessions),
+                  upsertSessions(sessions), staged.apply() else { return false }
+            if migration && !setSetting("usage_recount_v7", "done") { return false }
             bumpDataVersion()
-            settingsCache.set("usage_recount_v7", "done")
-            scanStatesCache = nil
-            totalsCache = nil
-            transactionWriteError = false
-            return
+            return true
         }
-        rollbackOrPoison()
-        transactionWriteError = false
+        if committed { staged.runPostCommitActions() }
+        return committed
+    }
+
+    func recountMiscountedUsage(claudePaths: [String], codexPaths: [String], dshPaths: [String]) {
+        guard setting("usage_recount_v7") == "pending" else { return }
+        // On a fresh store the regular incremental importer will read
+        // everything once. There is no historical usage to correct.
+        if turnCount() == 0 { _ = setSetting("usage_recount_v7", "done"); return }
+        let codex = codexPaths.filter { CodexParser.recountSessionID(path: $0, context: scanState($0).context) != nil }
+        let dsh = dshPaths.filter { DSHParser.recountSessionID(path: $0, context: scanState($0).context) != nil }
+        _ = replayUsage(claude: claudePaths, codex: codex, dsh: dsh, migration: true)
     }
 
     /// One-shot after the v8 migration: rewinds every Claude log so its rows
@@ -1680,40 +1744,6 @@ final class Database: @unchecked Sendable {
             }
             return setSetting("cache_split_replay", "done")
         }
-    }
-
-    /// Deletes `prefix + session + ":" … ";"` only. `;` is the next byte
-    /// after `:`, so a longer session id is outside the range. Caller holds
-    /// `lock` and an open transaction.
-    private func deleteRecountedSessions(tool: String, prefix: String, sessionIDs: Set<String>) -> Bool {
-        guard let db, !sessionIDs.isEmpty else { return true }
-        var stmt: OpaquePointer?
-        let sql = """
-        DELETE FROM turns
-        WHERE tool = ?
-          AND ((event_id >= ? AND event_id < ?)
-               OR (event_id >= ? AND event_id < ?));
-        """
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            return false
-        }
-        defer { sqlite3_finalize(stmt) }
-        for id in sessionIDs {
-            guard !id.isEmpty, !id.contains(":"), !id.contains(";") else { continue }
-            let lower = prefix + id + ":"
-            let upper = prefix + id + ";"
-            let legacyLower = "legacy-derived:\(tool):\(id):"
-            let legacyUpper = "legacy-derived:\(tool):\(id);"
-            sqlite3_bind_text(stmt, 1, (tool as NSString).utf8String, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 2, (lower as NSString).utf8String, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 3, (upper as NSString).utf8String, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 4, (legacyLower as NSString).utf8String, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 5, (legacyUpper as NSString).utf8String, -1, SQLITE_TRANSIENT)
-            if sqlite3_step(stmt) != SQLITE_DONE { return false }
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-        }
-        return true
     }
 
     /// Fills in costs that were never computed: a model the table has since
@@ -2182,11 +2212,11 @@ final class Database: @unchecked Sendable {
     }
 
     /// Per-day aggregates: day = local yyyymmdd int.
-    func dailyAggregates(days: Int) -> [DayAgg] {
+    func dailyAggregates(days: Int, now: Date = Date()) -> [DayAgg] {
         lock.lock(); defer { lock.unlock() }
         var out: [DayAgg] = []
         guard let db else { return out }
-        let from = startOfDay(daysAgo: days - 1)
+        let from = startOfDay(daysAgo: days - 1, now: now)
         var stmt: OpaquePointer?
         let sql = """
         SELECT CAST(strftime('%Y%m%d', bucket, 'unixepoch', 'localtime') AS INTEGER) AS day, tool,
@@ -2195,7 +2225,7 @@ final class Database: @unchecked Sendable {
         FROM (\(usageSource)) GROUP BY day, tool;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return out }
-        bindUsageRange(stmt, from: from, to: .max)
+        bindUsageRange(stmt, from: from, to: Int64(now.timeIntervalSince1970))
         while sqlite3_step(stmt) == SQLITE_ROW {
             out.append(DayAgg(
                 day: sqlite3_column_int64(stmt, 0),
@@ -2289,6 +2319,16 @@ final class Database: @unchecked Sendable {
         return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int64(stmt, 0)) : 0
     }
 
+    private func hasUndatedSessions() -> Bool {
+        guard let db else { return true }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM sessions WHERE updated <= 0 LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else {
+            return true
+        }
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
+
     func sessions(tool: ToolKind? = nil, search: String = "", sort: SessionSortOrder = .newest, limit: Int = 100) -> [SessionRow] {
         lock.lock(); defer { lock.unlock() }
         var out: [SessionRow] = []
@@ -2300,22 +2340,44 @@ final class Database: @unchecked Sendable {
         let knownCostExpr = codexSub
             ? "CASE WHEN s.tool IN ('codex','hermes') THEN 0 ELSE COUNT(CASE WHEN t.cost_quality IN ('actual','estimated') THEN 1 END) END"
             : "CASE WHEN s.tool='hermes' THEN 0 ELSE COUNT(CASE WHEN t.cost_quality IN ('actual','estimated') THEN 1 END) END"
-        let orderClause: String = switch sort {
-        case .newest:
-            "ORDER BY last_seen DESC, s.session_id ASC"
-        case .tokens:
-            "ORDER BY (CASE WHEN s.tool='codex' THEN COALESCE(SUM(t.input_tokens),0)+COALESCE(SUM(t.output_tokens),0) ELSE COALESCE(SUM(t.input_tokens),0)+COALESCE(SUM(t.output_tokens),0)+COALESCE(SUM(t.cache_read),0) END) DESC, last_seen DESC"
-        case .cost:
-            "ORDER BY COALESCE(\(cost),0) DESC, last_seen DESC"
+        let sql: String
+        if sort == .newest && !hasUndatedSessions() {
+            // Fast path: every session has a positive `updated` timestamp, so
+            // pre-limiting candidates before joining `turns` avoids scanning
+            // and grouping the full turns table.
+            sql = """
+            WITH recent AS (
+              SELECT s.tool, s.session_id, s.title, s.project, s.model, s.created, s.updated
+              FROM sessions s
+              WHERE s.updated > 0\(filter.sql)
+              ORDER BY s.updated DESC, s.session_id ASC
+              LIMIT ?
+            )
+            SELECT s.tool, s.session_id, s.title, s.project, s.model, s.created,
+                   s.updated AS last_seen,
+                   COALESCE(SUM(t.input_tokens),0), COALESCE(SUM(t.output_tokens),0), COALESCE(SUM(t.cache_read),0), COALESCE(\(cost),0), COUNT(t.id), \(knownCostExpr)
+            FROM recent s LEFT JOIN turns t ON t.tool=s.tool AND t.session_id=s.session_id
+            GROUP BY s.tool, s.session_id
+            ORDER BY last_seen DESC, s.session_id ASC;
+            """
+        } else {
+            let orderClause: String = switch sort {
+            case .newest:
+                "ORDER BY last_seen DESC, s.session_id ASC"
+            case .tokens:
+                "ORDER BY (CASE WHEN s.tool='codex' THEN COALESCE(SUM(t.input_tokens),0)+COALESCE(SUM(t.output_tokens),0) ELSE COALESCE(SUM(t.input_tokens),0)+COALESCE(SUM(t.output_tokens),0)+COALESCE(SUM(t.cache_read),0) END) DESC, last_seen DESC"
+            case .cost:
+                "ORDER BY COALESCE(\(cost),0) DESC, last_seen DESC"
+            }
+            sql = """
+            SELECT s.tool, s.session_id, s.title, s.project, s.model, s.created,
+                   CASE WHEN s.updated > 0 THEN s.updated ELSE COALESCE(MAX(t.ts), 0) END AS last_seen,
+                   COALESCE(SUM(t.input_tokens),0), COALESCE(SUM(t.output_tokens),0), COALESCE(SUM(t.cache_read),0), COALESCE(\(cost),0), COUNT(t.id), \(knownCostExpr)
+            FROM sessions s LEFT JOIN turns t ON t.tool=s.tool AND t.session_id=s.session_id
+            WHERE \(Self.listedSession)\(filter.sql)
+            GROUP BY s.tool, s.session_id \(orderClause) LIMIT ?;
+            """
         }
-        let sql = """
-        SELECT s.tool, s.session_id, s.title, s.project, s.model, s.created,
-               CASE WHEN s.updated > 0 THEN s.updated ELSE COALESCE(MAX(t.ts), 0) END AS last_seen,
-               COALESCE(SUM(t.input_tokens),0), COALESCE(SUM(t.output_tokens),0), COALESCE(SUM(t.cache_read),0), COALESCE(\(cost),0), COUNT(t.id), \(knownCostExpr)
-        FROM sessions s LEFT JOIN turns t ON t.tool=s.tool AND t.session_id=s.session_id
-        WHERE \(Self.listedSession)\(filter.sql)
-        GROUP BY s.tool, s.session_id \(orderClause) LIMIT ?;
-        """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return out }
         var idx: Int32 = 1
@@ -2800,7 +2862,7 @@ final class Database: @unchecked Sendable {
                SUM(cache_write)
         FROM turns
         WHERE tool = ? AND ts >= ? AND ts < ?
-          AND (source_instance NOT LIKE 'ssh:%' OR ts >= ?)
+          AND (source_instance NOT LIKE 'ssh:%' OR (ts >= ? AND source_instance = ?))
         GROUP BY model;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -2809,6 +2871,9 @@ final class Database: @unchecked Sendable {
         sqlite3_bind_int64(stmt, 2, start)
         sqlite3_bind_int64(stmt, 3, end)
         sqlite3_bind_int64(stmt, 4, otherComputerSince)
+        let host = setting(AntigravityRemoteSync.hostKey) ?? ""
+        let instance = host.isEmpty ? "" : "ssh:" + AntigravityRemoteSync.digest(host)
+        sqlite3_bind_text(stmt, 5, (instance as NSString).utf8String, -1, SQLITE_TRANSIENT)
         var out: [QuotaCycleEstimator.RawModelUsage] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let rawModel = SQLiteText.column(stmt, 0) ?? ""
@@ -2841,7 +2906,7 @@ final class Database: @unchecked Sendable {
         SELECT ts, COALESCE(model, ''), \(ToolKind.totalTokensSQL), cost
         FROM turns
         WHERE tool = ? AND ts >= ? AND ts <= ?
-          AND (source_instance NOT LIKE 'ssh:%' OR ts >= ?)
+          AND (source_instance NOT LIKE 'ssh:%' OR (ts >= ? AND source_instance = ?))
         ORDER BY ts;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -2850,6 +2915,9 @@ final class Database: @unchecked Sendable {
         sqlite3_bind_int64(stmt, 2, samples[0].ts)
         sqlite3_bind_int64(stmt, 3, samples[intervalCount].ts)
         sqlite3_bind_int64(stmt, 4, otherComputerSince)
+        let host = setting(AntigravityRemoteSync.hostKey) ?? ""
+        let instance = host.isEmpty ? "" : "ssh:" + AntigravityRemoteSync.digest(host)
+        sqlite3_bind_text(stmt, 5, (instance as NSString).utf8String, -1, SQLITE_TRANSIENT)
 
         var idx = 0
         while sqlite3_step(stmt) == SQLITE_ROW {
@@ -2881,14 +2949,18 @@ final class Database: @unchecked Sendable {
         modelFilter: [String]? = nil,
         now: Int64 = Int64(Date().timeIntervalSince1970)
     ) -> QuotaCycleEstimator.CycleSummary {
+        lock.lock(); defer { lock.unlock() }
         let windowStart = resetAt - windowSeconds
-        let other = AntigravityRemoteSync.sameAccountSince(setting(AntigravityRemoteSync.sameAccountKey))
-        let rawModels = quotaCycleModelTotals(tool: tool, start: windowStart, end: resetAt,
+        let other = AntigravityRemoteSync.confirmedSince(database: self)
+        // Match the token numerator to the quota reading, even when
+        // the collector has already imported more recent calls.
+        let cutoff = now == .max ? now : now + 1
+        let rawModels = quotaCycleModelTotals(tool: tool, start: windowStart, end: min(resetAt, cutoff),
                                               modelFilter: modelFilter, otherComputerSince: other)
         let since = now - QuotaCycleEstimator.calibrationLookbackSeconds
-        let recentModels = quotaCycleModelTotals(tool: tool, start: since, end: now,
+        let recentModels = quotaCycleModelTotals(tool: tool, start: since, end: cutoff,
                                                  modelFilter: modelFilter, otherComputerSince: other)
-        let samples = quotaSamples(source: source, windowKey: windowKey, since: since)
+        let samples = quotaSamples(source: source, windowKey: windowKey, since: since).filter { $0.ts <= now }
         let locals = quotaIntervalLocalTotals(tool: tool, samples: samples, modelFilter: modelFilter,
                                               otherComputerSince: other)
         return QuotaCycleEstimator.estimate(
@@ -3205,10 +3277,10 @@ final class Database: @unchecked Sendable {
     }
 
     /// Daily aggregates grouped by (day, model) for the model grouping view.
-    func dailyAggregatesByModel(days: Int) -> [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64, cacheWrite: Int64)] {
+    func dailyAggregatesByModel(days: Int, now: Date = Date()) -> [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64, cacheWrite: Int64)] {
         lock.lock(); defer { lock.unlock() }
         guard let db else { return [] }
-        let since = startOfDay(daysAgo: max(days - 1, 0))
+        let since = startOfDay(daysAgo: max(days - 1, 0), now: now)
         var stmt: OpaquePointer?
         let sql = """
         SELECT CAST(strftime('%Y%m%d', bucket, 'unixepoch', 'localtime') AS INTEGER) AS day,
@@ -3218,7 +3290,7 @@ final class Database: @unchecked Sendable {
         FROM (\(usageSource)) GROUP BY day, model ORDER BY day;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
-        bindUsageRange(stmt, from: since, to: .max)
+        bindUsageRange(stmt, from: since, to: Int64(now.timeIntervalSince1970))
         var out: [(Int64, String, Int64, Int64, Int64, Double, Int64, Int64, Int64)] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             out.append((sqlite3_column_int64(stmt, 0),
@@ -3385,29 +3457,10 @@ final class Database: @unchecked Sendable {
         return out
     }
 
-    /// Removes the Claude and Codex sessions whose logs are still on disk and
-    /// rewinds those logs in one transaction. History whose log is gone cannot
-    /// be read back and stays. Callers must first create a backup; the next
-    /// collector scan rebuilds the removed rows.
     func resetLocalUsage(claudePaths: [String], codexPaths: [String]) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        let targets = rebuildTargets(claudePaths: claudePaths, codexPaths: codexPaths)
-        return inTransaction {
-            guard deleteRecountedSessions(tool: "claude", prefix: "claude:", sessionIDs: targets.claude),
-                  deleteRecountedSessions(tool: "codex", prefix: "codex:", sessionIDs: targets.codex) else {
-                markTransactionWriteFailure()
-                return false
-            }
-            for path in targets.reset where !setScanState(path, size: 0, mtime: 0, identity: 0, context: nil) {
-                return false
-            }
-            // Deletes do not grow MAX(id); bump the version stamp so the
-            // snapshot cache invalidates after a local rebuild.
-            scanStatesCache = nil
-            bumpDataVersion()
-            return true
-        }
+        replayUsage(claude: claudePaths, codex: codexPaths, dsh: [], migration: false)
     }
+
     /// Clears usage/history tables without touching settings or credentials.
     /// The caller must create a protected backup first. Any failed statement
     /// rolls back; if rollback itself fails, this connection is poisoned.
@@ -3444,6 +3497,7 @@ final class Database: @unchecked Sendable {
               'or_credits_epoch',
               'deepseek_balance_epoch'
             )
+            OR k GLOB 'opencode_perf_pending_*'
             OR k LIKE 'antigravity_gen_%'
             OR k LIKE 'remote_watermark_%';
             """
@@ -3535,8 +3589,17 @@ final class Database: @unchecked Sendable {
             return false
         }
         defer { sqlite3_close(handle) }
-        guard sqlite3_exec(handle, "DELETE FROM settings WHERE k IN ('or_keys','openrouter_key','go_auth_cookie','go_workspace_id','remote_feed_url');",
-                           nil, nil, nil) == SQLITE_OK else { return false }
+        // A portable usage export contains no machine-specific cursors,
+        // endpoint settings or route baselines. Managed backups stay intact.
+        let redact = """
+        DELETE FROM settings WHERE k NOT IN ('codex_billing_mode','usage_period_mode','usage_period_week_start',
+            'usage_recount_v7','cache_split_replay');
+        DELETE FROM scan_state;
+        DELETE FROM perf_cursors;
+        DELETE FROM session_totals;
+        UPDATE turns SET event_id='export:' || id, source_instance='export';
+        """
+        guard sqlite3_exec(handle, redact, nil, nil, nil) == SQLITE_OK else { return false }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(handle, "VACUUM INTO ?;", -1, &statement, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(statement) }
@@ -3604,7 +3667,7 @@ final class Database: @unchecked Sendable {
                 return false
             }
             close()
-            openLocked(dbPath)
+            openLocked(dbPath, verifyRollup: true)
             guard isUsable(comparedTo: reference) else {
                 if db != nil {
                     let replaced = replaceContents(from: rollbackPath)
@@ -3615,7 +3678,7 @@ final class Database: @unchecked Sendable {
                 } else {
                     Self.replaceFilesFromRollback(rollbackPath: rollbackPath, dbPath: dbPath)
                 }
-                openLocked(dbPath)
+                openLocked(dbPath, verifyRollup: true)
                 return false
             }
             bumpDataVersion()
@@ -3826,9 +3889,9 @@ final class Database: @unchecked Sendable {
         SQLiteText.column(stmt, idx)
     }
 
-    private func startOfDay(daysAgo: Int) -> Int64 {
+    private func startOfDay(daysAgo: Int, now: Date = Date()) -> Int64 {
         let cal = Calendar.current
-        let today = cal.startOfDay(for: Date())
+        let today = cal.startOfDay(for: now)
         guard let day = cal.date(byAdding: .day, value: -daysAgo, to: today) else {
             return Int64(today.timeIntervalSince1970)
         }
@@ -3929,7 +3992,7 @@ final class Database: @unchecked Sendable {
     /// day grouping stays exact in any time zone.
     static let rollupBucketSeconds: Int64 = 900
     /// Bump when the rollup table or trigger definitions change.
-    private static let rollupSchemaVersion = "6"
+    private static let rollupSchemaVersion = "7"
 
     /// Test hook: false routes every aggregate through raw `turns` rows, the
     /// reference the rollup path must match exactly.
@@ -3958,7 +4021,8 @@ final class Database: @unchecked Sendable {
         ELSE \(row).input_tokens + \(row).cache_read END + \(row).cache_write
         """
         let longContext = """
-        ((\(row).model LIKE '%gpt-6.1-sol%' OR \(row).model LIKE '%gpt-6.1-terra%' \
+        ((\(row).model LIKE '%gpt-6.3-astra%' OR \(row).model LIKE '%gpt-6.2-astra%' \
+        OR \(row).model LIKE '%gpt-6.1-sol%' OR \(row).model LIKE '%gpt-6.1-terra%' \
         OR \(row).model LIKE '%gpt-6-astra%' OR \(row).model LIKE '%gpt-6-sol%' OR \(row).model LIKE '%gpt-6-luna%' \
         OR \(row).model LIKE '%gpt-5.6%' OR \(row).model LIKE '%gpt-5.5%' OR \(row).model LIKE '%gpt-5.4%') \
         AND \(row).model NOT LIKE '%mini%' AND \(row).model NOT LIKE '%nano%' AND \(row).model NOT LIKE '%cyber%')
@@ -4058,9 +4122,28 @@ final class Database: @unchecked Sendable {
         return true
     }
 
+    /// Lightweight signature of `turns` metadata + `turn_rollup` totals so
+    /// unchanged reopens skip the full-table `rollupMismatchCount()` scan while
+    /// still catching external edits or writes since the last verification.
+    private func rollupVerificationSignature() -> String? {
+        guard let db else { return nil }
+        var stmt: OpaquePointer?
+        let sql = """
+        SELECT (SELECT COUNT(*) || ':' || COALESCE(MAX(id), 0) FROM turns)
+            || '|' || COALESCE((SELECT v FROM settings WHERE k='data_version'), '0')
+            || '|' || (SELECT COUNT(*) || ':' || COALESCE(SUM(n), 0) || ':' || COALESCE(SUM(input_tokens), 0)
+                           || ':' || COALESCE(SUM(output_tokens), 0) || ':' || COALESCE(SUM(cache_read), 0)
+                           || ':' || COALESCE(SUM(cache_write), 0) FROM turn_rollup);
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW, let raw = SQLiteText.column(stmt, 0) else { return nil }
+        return "\(Self.rollupSchemaVersion)|\(raw)"
+    }
+
     /// Installs the rollup on first run or after a definition change, and
     /// otherwise checks it against `turns`, rebuilding on any mismatch.
-    private func ensureRollup() {
+    private func ensureRollup(forceVerify: Bool = false) {
         lock.lock(); defer { lock.unlock() }
         guard let db else { return }
         aggregatesUseRollup = true
@@ -4085,11 +4168,23 @@ final class Database: @unchecked Sendable {
                 NSLog("[ToastMonitor] rollup install failed; aggregates read raw turns")
             } else {
                 settingsCache.set("turn_rollup_schema", Self.rollupSchemaVersion)
+                if let sig = rollupVerificationSignature() {
+                    _ = setSetting("turn_rollup_verified", sig)
+                }
             }
             return
         }
+        if !forceVerify, let sig = rollupVerificationSignature(),
+           setting("turn_rollup_verified") == sig {
+            return
+        }
         let mismatches = rollupMismatchCount()
-        guard mismatches != 0 else { return }
+        guard mismatches != 0 else {
+            if let sig = rollupVerificationSignature() {
+                _ = setSetting("turn_rollup_verified", sig)
+            }
+            return
+        }
         NSLog("[ToastMonitor] rollup drift in %d groups; rebuilding", mismatches)
         guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
             aggregatesUseRollup = false
@@ -4098,6 +4193,8 @@ final class Database: @unchecked Sendable {
         if !execRollupSQL(Self.rollupRebuildSQL) || sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
             rollbackOrPoison()
             aggregatesUseRollup = false
+        } else if let sig = rollupVerificationSignature() {
+            _ = setSetting("turn_rollup_verified", sig)
         }
     }
 
@@ -4201,7 +4298,12 @@ final class Database: @unchecked Sendable {
           last_ms = CASE WHEN last_ms IS NULL THEN excluded.last_ms
                          WHEN excluded.last_ms IS NULL THEN last_ms
                          ELSE MAX(last_ms, excluded.last_ms) END,
-          output_tokens = MAX(output_tokens, excluded.output_tokens);
+          output_tokens = MAX(output_tokens, excluded.output_tokens)
+        WHERE (model IS NULL AND excluded.model IS NOT NULL)
+           OR (request_ms IS NULL AND excluded.request_ms IS NOT NULL)
+           OR (first_ms IS NULL AND excluded.first_ms IS NOT NULL)
+           OR (excluded.last_ms IS NOT NULL AND (last_ms IS NULL OR excluded.last_ms > last_ms))
+           OR excluded.output_tokens > output_tokens;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -4213,6 +4315,7 @@ final class Database: @unchecked Sendable {
             if let value { sqlite3_bind_int64(stmt, index, value) } else { sqlite3_bind_null(stmt, index) }
         }
         var ok = true
+        var changed = false
         for s in samples {
             sqlite3_bind_text(stmt, 1, (s.tool.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
             sqlite3_bind_text(stmt, 2, (s.key as NSString).utf8String, -1, SQLITE_TRANSIENT)
@@ -4224,11 +4327,11 @@ final class Database: @unchecked Sendable {
             if sqlite3_step(stmt) != SQLITE_DONE {
                 ok = false
                 markTransactionWriteFailure()
-            }
+            } else if sqlite3_changes(db) > 0 { changed = true }
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
         }
-        if ok && !samples.isEmpty { bumpDataVersion() }
+        if ok && changed { bumpDataVersion() }
         return ok
     }
 

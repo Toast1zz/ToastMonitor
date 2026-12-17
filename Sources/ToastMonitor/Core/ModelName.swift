@@ -31,6 +31,13 @@ enum ModelName {
     private static let trailingModifiers: Set<String> = [
         "low", "medium", "high", "xhigh", "minimal", "thinking", "tiered",
     ]
+    /// Unversioned provider aliases that currently point to a specific release.
+    /// Merging here unifies every screen that groups by `display` (Popover,
+    /// Overview, Analysis, Performance, QuotaCycleEstimator) while keeping the
+    /// raw model id untouched in SQLite and CSV exports.
+    private static let aliases: [String: String] = [
+        "DeepSeek Flash": "DeepSeek V4.1 Flash",
+    ]
 
     static func display(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -107,7 +114,8 @@ enum ModelName {
         if let brand = brands[tokens[0]], brand.hyphenated, words.count > 1, words[1].first?.isNumber == true {
             words.replaceSubrange(0...1, with: [words[0] + "-" + words[1]])
         }
-        return words.joined(separator: " ")
+        let formatted = words.joined(separator: " ")
+        return aliases[formatted] ?? formatted
     }
 
     /// "Claude Opus 5.5" from the tokens after "claude" (family and version in any

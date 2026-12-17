@@ -91,7 +91,7 @@ jobs:
         # its own scratch path and actually recompiles.
         run: ./scripts/check-strict-concurrency.sh "${{ runner.temp }}/strict-concurrency"
 
-      # Four dashboard pages, the popover, and two settings panes in light/dark.
+      # Five dashboard pages, the popover, and three settings panes in light/dark.
       # Average-hash comparison tolerates minor antialiasing changes while
       # still catching blank renders and structural layout regressions.
       - name: Visual regression gate
@@ -149,14 +149,16 @@ jobs:
           rm -f "$CERT_PATH"
 
       - name: Assemble signed app
-        if: ${{ env.TM_SIGNING_IDENTITY != '' }}
+        if: ${{ env.TM_SIGNING_IDENTITY != '' && env.TM_BUILD_CERTIFICATE_BASE64 != '' && env.TM_P12_PASSWORD != '' }}
         env:
           TM_SKIP_INSTALL: "1"
           TM_BUILD_NUMBER: ${{ github.run_number }}
+          TM_KEYCHAIN_PATH: ${{ runner.temp }}/tm-release.keychain-db
+          TM_ARCHS: "arm64"
         run: |
           export TM_VERSION="${GITHUB_REF_NAME#v}"
           ./scripts/build-app.sh
-          ditto -c -k --sequesterRsrc --keepParent dist/ToastMonitor.app "dist/ToastMonitor-${TM_VERSION}.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/ToastMonitor.app "dist/ToastMonitor-${TM_VERSION}-arm64.zip"
 
       - name: Cleanup ephemeral keychain
         if: always()
@@ -165,7 +167,7 @@ jobs:
           security delete-keychain "${{ runner.temp }}/tm-release.keychain-db" 2>/dev/null || true
 
       - name: Upload app archive
-        if: ${{ env.TM_SIGNING_IDENTITY != '' }}
+        if: ${{ env.TM_SIGNING_IDENTITY != '' && env.TM_BUILD_CERTIFICATE_BASE64 != '' && env.TM_P12_PASSWORD != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ToastMonitor-${{ github.ref_name }}

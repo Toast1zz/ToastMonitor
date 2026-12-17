@@ -20,7 +20,7 @@ enum Pricing {
     /// Labels the table that priced a row. Bumping it does not touch stored
     /// costs: a price change applies to new usage, and history keeps what it
     /// was priced at. Only `correctedModels` below are ever repriced.
-    static let version = "2026-12-11"
+    static let version = "2026-12-12"
     /// A row priced before this revision by a model in `correctedModels` was
     /// priced from a wrong table entry, so its stored cost is an error rather
     /// than history. Add to this only when the table itself was wrong.
@@ -39,7 +39,7 @@ enum Pricing {
     // and suffixed variants (`:online`, `[1m]`, `-latest`).
     // A trailing % on `gpt-5.4` would also mark mini and nano, which have no
     // long-context rate.
-    static let longContextModels = ["%gpt-6.1-sol%", "%gpt-6.1-terra%", "%gpt-6-astra%", "%gpt-6-sol%", "%gpt-6-luna%",
+    static let longContextModels = ["%gpt-6.3-astra%", "%gpt-6.2-astra%", "%gpt-6.1-sol%", "%gpt-6.1-terra%", "%gpt-6-astra%", "%gpt-6-sol%", "%gpt-6-luna%",
                                     "%gpt-5.6-sol%", "%gpt-5.6-terra%", "%gpt-5.6-luna%", "%gpt-5.6-20%", "%gpt-5.6-latest%", "%gpt-5.6:%", "%gpt-5.6[%", "%gpt-5.6",
                                     "%gpt-5.5-pro%", "%gpt-5.5-20%", "%gpt-5.5-latest%", "%gpt-5.5:%", "%gpt-5.5[%", "%gpt-5.5",
                                     "%gpt-5.4-pro%", "%gpt-5.4-20%", "%gpt-5.4-latest%", "%gpt-5.4:%", "%gpt-5.4[%", "%gpt-5.4"]
@@ -87,6 +87,8 @@ enum Pricing {
         // cost 2× input and cache, 1.5× output. OpenAI does not say whether the
         // whole request pays that, so charging all of it is an estimate.
         // https://developers.openai.com/api/docs/pricing
+        ("gpt-6.3-astra", longContext(ModelPrice(input: 8, output: 40, cacheRead: 0.40, cacheWrite: 10))),
+        ("gpt-6.2-astra", longContext(ModelPrice(input: 8, output: 40, cacheRead: 0.40, cacheWrite: 10))),
         ("gpt-6.1-sol", longContext(ModelPrice(input: 2, output: 10, cacheRead: 0.10, cacheWrite: 2.50))),
         ("gpt-6.1-terra", longContext(ModelPrice(input: 1, output: 5, cacheRead: 0.05, cacheWrite: 1.25))),
         ("gpt-6-astra", longContext(ModelPrice(input: 10, output: 50, cacheRead: 1, cacheWrite: 12.50))),
@@ -126,7 +128,10 @@ enum Pricing {
         ("gpt-4o", ModelPrice(input: 2.5, output: 10, cacheRead: 1.25, cacheWrite: 2.5)),
         ("gpt-4", ModelPrice(input: 2.5, output: 10, cacheRead: 1.25, cacheWrite: 2.5)),
         // DeepSeek
+        // `deepseek-flash` currently aliases `deepseek-v4.1-flash`.
+        ("deepseek-v4.1-flash", ModelPrice(input: 0.28, output: 0.42, cacheRead: 0.028, cacheWrite: 0.28)),
         ("deepseek-v4-flash", ModelPrice(input: 0.28, output: 0.42, cacheRead: 0.028, cacheWrite: 0.28)),
+        ("deepseek-flash", ModelPrice(input: 0.28, output: 0.42, cacheRead: 0.028, cacheWrite: 0.28)),
         ("deepseek-v4", ModelPrice(input: 0.28, output: 0.42, cacheRead: 0.028, cacheWrite: 0.28)),
         ("deepseek-chat", ModelPrice(input: 0.28, output: 0.42, cacheRead: 0.028, cacheWrite: 0.28)),
         ("deepseek-r1", ModelPrice(input: 0.55, output: 2.19, cacheRead: 0.055, cacheWrite: 0.55)),

@@ -39,10 +39,11 @@ UNIVERSAL_ARCHIVE=""
 if [[ -n "${3:-}" && -f "$3" ]]; then
     UNIVERSAL_ARCHIVE="$3"
     OUT="${EXPLICIT_OUT:-appcast.json}"
-    ARM64_URL="https://github.com/Toast1zz/ToastMonitor/releases/download/v$VERSION/ToastMonitor-$VERSION-arm64.zip"
-    UNIVERSAL_URL="https://github.com/Toast1zz/ToastMonitor/releases/download/v$VERSION/ToastMonitor-$VERSION-universal.zip"
+    ARM64_URL="https://github.com/Toast1zz/ToastMonitor/releases/download/v$VERSION/$(basename "$ARCHIVE")"
+    UNIVERSAL_URL="https://github.com/Toast1zz/ToastMonitor/releases/download/v$VERSION/$(basename "$UNIVERSAL_ARCHIVE")"
     LEGACY_ARCHIVE="$UNIVERSAL_ARCHIVE"
     LEGACY_URL="$UNIVERSAL_URL"
+    [[ "$ARM64_URL" != *'"'* && "$ARM64_URL" != *'\'* ]] || { echo "arm64 download URL contains illegal JSON characters" >&2; exit 1; }
 else
     OUT="${EXPLICIT_OUT:-appcast.json}"
     if [[ -n "${3:-}" ]]; then
@@ -53,7 +54,7 @@ else
     # is stable forever and still redirects to the object store over HTTPS.
     # Note the leading "v": git tags are v1.2.2 while VERSION is 1.2.2.
     #
-        LEGACY_URL="https://github.com/Toast1zz/ToastMonitor/releases/download/v$VERSION/ToastMonitor-$VERSION-arm64.zip"
+        LEGACY_URL="https://github.com/Toast1zz/ToastMonitor/releases/download/v$VERSION/$(basename "$ARCHIVE")"
     fi
     LEGACY_ARCHIVE="$ARCHIVE"
 fi

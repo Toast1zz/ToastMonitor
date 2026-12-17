@@ -8,6 +8,7 @@ struct DatabaseProblemView: View {
     @ObservedObject private var app = AppState.shared
     @State private var latestBackup: URL?
     @State private var failed = false
+    @State private var isRecovering = false
 
     private var title: String {
         switch problem {
@@ -33,10 +34,15 @@ struct DatabaseProblemView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             HStack(spacing: 8) {
+                if isRecovering {
+                    ProgressView().controlSize(.small)
+                }
                 if latestBackup != nil {
                     Button("Restore Latest Backup…") { confirmRecovery(from: latestBackup) }
+                        .disabled(isRecovering)
                 }
                 Button("Start Fresh…") { confirmRecovery(from: nil) }
+                    .disabled(isRecovering)
                 Button("Show in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Database.shared.dbPath)])
                 }
@@ -54,6 +60,7 @@ struct DatabaseProblemView: View {
     }
 
     private func confirmRecovery(from backup: URL?) {
+        guard !isRecovering else { return }
         let alert = NSAlert()
         if let backup {
             let date = (try? backup.resourceValues(forKeys: [.contentModificationDateKey]))?
@@ -69,9 +76,12 @@ struct DatabaseProblemView: View {
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        isRecovering = true
+        failed = false
         DispatchQueue.global(qos: .userInitiated).async {
             let ok = DataMaintenance.recover(from: backup)
             DispatchQueue.main.async {
+                isRecovering = false
                 if ok {
                     failed = false
                     app.databaseWasReplaced()

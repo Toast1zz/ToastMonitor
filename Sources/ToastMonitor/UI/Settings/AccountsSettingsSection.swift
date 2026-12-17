@@ -129,10 +129,8 @@ struct AccountsSettingsSection: View {
         Section("Accounts") {
             account("claude", "Claude", symbol: ToolKind.claude.symbol, color: ToolKind.claude.color,
                     status: claudeStatus) {
-                Toggle("Read quota from Claude Code", isOn: Binding(
-                    get: { claudeQuota.enabled },
-                    set: { claudeQuota.setEnabled($0) }
-                ))
+                QuotaToggle(title: "Read quota from Claude Code", writer: claudeQuota.preferenceWriter,
+                            enabled: claudeQuota.enabled, change: { claudeQuota.setEnabled($0) })
                 Text("Uses an undocumented Anthropic endpoint with your Claude Code login. "
                      + "Anthropic's Consumer Terms restrict these OAuth tokens to Claude Code and claude.ai.")
                     .font(.callout)
@@ -147,10 +145,8 @@ struct AccountsSettingsSection: View {
             }
             account("codex", "Codex", symbol: ToolKind.codex.symbol, color: ToolKind.codex.color,
                     status: codexStatus) {
-                Toggle("Read Codex quota", isOn: Binding(
-                    get: { codexQuota.enabled },
-                    set: { codexQuota.setEnabled($0) }
-                ))
+                QuotaToggle(title: "Read Codex quota", writer: codexQuota.preferenceWriter,
+                            enabled: codexQuota.enabled, change: { codexQuota.setEnabled($0) })
                 LabeledContent("Billing") {
                     Picker("Billing", selection: $codexBilling) {
                         Text("Subscription").tag("subscription")
@@ -177,10 +173,8 @@ struct AccountsSettingsSection: View {
             }
             account("grok", "Grok", symbol: "x.circle.fill", color: TMDesign.grok,
                     status: grokStatus) {
-                Toggle("Read Grok quota", isOn: Binding(
-                    get: { grokQuota.enabled },
-                    set: { grokQuota.setEnabled($0) }
-                ))
+                QuotaToggle(title: "Read Grok quota", writer: grokQuota.preferenceWriter,
+                            enabled: grokQuota.enabled, change: { grokQuota.setEnabled($0) })
                 LabeledContent("Login") {
                     if grokQuota.state.configured {
                         Text("Grok CLI")
@@ -191,10 +185,8 @@ struct AccountsSettingsSection: View {
             }
             account("antigravity", "Antigravity", symbol: "a.circle.fill", color: TMDesign.antigravity,
                     status: antigravityStatus) {
-                Toggle("Read Antigravity quota", isOn: Binding(
-                    get: { antigravity.enabled },
-                    set: { antigravity.setEnabled($0) }
-                ))
+                QuotaToggle(title: "Read Antigravity quota", writer: antigravity.preferenceWriter,
+                            enabled: antigravity.enabled, change: { antigravity.setEnabled($0) })
                 if !antigravity.state.configured {
                     LabeledContent("Login") {
                         Text("Open Antigravity or Gemini and sign in")
@@ -238,9 +230,27 @@ struct AccountsSettingsSection: View {
         .onChange(of: codexBilling) { value in
             CodexBillingModeCoordinator.shared.set(value, restoreSelection: { codexBilling = $0 })
         }
-        .onChange(of: showGoForm) { if !$0 { goWS = ""; goCookie = "" } }
-        .onChange(of: showORForm) { if !$0 { orKey = ""; orAppend = false } }
-        .onChange(of: showCCForm) { if !$0 { ccCookie = "" } }
+        .onChange(of: showGoForm) { open in
+            if open {
+                if message["go"]?.failed == true { message["go"] = nil }
+            } else {
+                goWS = ""; goCookie = ""
+            }
+        }
+        .onChange(of: showORForm) { open in
+            if open {
+                if message["router"]?.failed == true { message["router"] = nil }
+            } else {
+                orKey = ""; orAppend = false
+            }
+        }
+        .onChange(of: showCCForm) { open in
+            if open {
+                if message["cc"]?.failed == true { message["cc"] = nil }
+            } else {
+                ccCookie = ""
+            }
+        }
         .sheet(isPresented: $showGoForm) { goSheet }
         .sheet(isPresented: $showORForm) { openRouterSheet }
         .sheet(isPresented: $showCCForm) { commandCodeSheet }
@@ -467,13 +477,18 @@ struct AccountsSettingsSection: View {
                 Text(note.text)
                     .foregroundStyle(TMDesign.danger)
             }
+            let busy = busyKeys.contains(key)
             HStack {
+                if busy {
+                    ProgressView().controlSize(.small)
+                }
                 Spacer()
                 Button("Cancel", action: cancel)
                     .keyboardShortcut(.cancelAction)
+                    .disabled(busy)
                 Button(saveTitle, action: save)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!canSave)
+                    .disabled(!canSave || busy)
             }
         }
         .padding(24)
@@ -581,4 +596,20 @@ struct AccountsSettingsSection: View {
 
 private extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
+private struct QuotaToggle: View {
+    let title: String
+    @ObservedObject var writer: QuotaPreferenceWriter
+    let enabled: Bool
+    let change: @MainActor @Sendable (Bool) -> Void
+
+    var body: some View {
+        Toggle(title, isOn: Binding(get: { enabled }, set: change))
+            .disabled(writer.saving)
+        if let error = writer.error {
+            Text(error).foregroundStyle(TMDesign.danger)
+            Button("Retry Save") { change(writer.requested) }
+        }
+    }
 }

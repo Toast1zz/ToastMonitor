@@ -127,15 +127,18 @@ final class AntigravityQuotaClient: ObservableObject {
     }
 
     /// On by default: the source is a local server and nothing is sent anywhere.
+    let preferenceWriter = QuotaPreferenceWriter()
+
     func setEnabled(_ on: Bool) {
-        guard on != enabled else { return }
-        DispatchQueue.global(qos: .utility).async {
-            _ = Database.shared.setSetting(Self.enabledSettingKey, on ? nil : "0")
+        guard on != enabled || preferenceWriter.saving || preferenceWriter.error != nil else { return }
+        if !on { applyEnabled(false) }
+        preferenceWriter.save(key: Self.enabledSettingKey, on: on, defaultOn: true) { [weak self] saved in
+            if saved && on { self?.applyEnabled(true) }
         }
-        applyEnabled(on)
     }
 
     func reloadFromDatabase() {
+        preferenceWriter.invalidate()
         let on = Database.shared.setting(Self.enabledSettingKey) != "0"
         applyEnabled(on)
     }
@@ -559,8 +562,7 @@ final class AntigravityQuotaClient: ObservableObject {
     /// A subscription recorded with plan "google" names the row over the API tier.
     nonisolated static func plan(subscriptions: [Database.Subscription], apiPlan: String?,
                                  now: Date = Date()) -> String? {
-        let nowSeconds = Int64(now.timeIntervalSince1970)
-        return subscriptions.first { $0.plan == "google" && ($0.endDate == 0 || $0.endDate > nowSeconds) }?.name
+        return SubscriptionMath.recordedName("google", in: subscriptions, now: now)
             ?? apiPlan
     }
 

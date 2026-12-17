@@ -171,14 +171,14 @@ final class CommandCodeQuotaClient: ObservableObject {
         backoff.succeeded()
     }
 
-    private static func normalizedCookie(_ raw: String) -> String? {
+    nonisolated static func normalizedCookie(_ raw: String) -> String? {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
         // Bare token convenience: wrap in the production cookie name.
         if !value.contains("=") {
             value = "__Secure-commandcode_prod_.session_token=\(value)"
         }
-        guard !value.isEmpty,
-              value.count <= maxCookieLength,
+        guard value.count <= maxCookieLength,
               value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
         return value
     }

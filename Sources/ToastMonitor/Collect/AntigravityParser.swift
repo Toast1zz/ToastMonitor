@@ -19,7 +19,9 @@ import SQLite3
 ///
 /// `input` excludes cache reads (Gemini reports them separately here).
 enum AntigravityParser {
-    static func watermarkKey(_ cascadeID: String) -> String { "antigravity_gen_\(cascadeID)" }
+    static func watermarkKey(_ cascadeID: String, instance: String = "local") -> String {
+        "antigravity_gen_v2_\(instance)_\(cascadeID)"
+    }
 
     static var root: String {
         AntigravityQuotaClient.appDataDir().path
@@ -134,7 +136,7 @@ enum AntigravityParser {
 
         for path in paths {
             let cascade = cascadeID(path)
-            let watermark = Int64(database.setting(watermarkKey(cascade)) ?? "") ?? -1
+            let watermark = Int64(database.setting(watermarkKey(cascade, instance: sourceInstance)) ?? "") ?? -1
             let pathSig = fileSignature(path)
             let cacheKey = "\(scope):\(path)"
             let expectedSig = pathSig.map { "\($0)|wm=\(watermark)" }
@@ -149,7 +151,7 @@ enum AntigravityParser {
                 continue
             }
             if let pathSig {
-                let updatedWm = Int64(database.setting(watermarkKey(cascade)) ?? "") ?? watermark
+                let updatedWm = Int64(database.setting(watermarkKey(cascade, instance: sourceInstance)) ?? "") ?? watermark
                 let nextSig = "\(pathSig)|wm=\(updatedWm)"
                 database.onCommit {
                     scanCache.setPathSignature(cacheKey, nextSig)
@@ -166,7 +168,7 @@ enum AntigravityParser {
             for path in paths {
                 let cascade = cascadeID(path)
                 guard !updatedCascades.contains(cascade), let summary = summaries[cascade],
-                      (Int64(database.setting(watermarkKey(cascade)) ?? "") ?? -1) >= 0 else { continue }
+                      (Int64(database.setting(watermarkKey(cascade, instance: sourceInstance)) ?? "") ?? -1) >= 0 else { continue }
                 sessions.append(SessionInfo(tool: .antigravity, sessionID: cascade,
                                             title: summary.title, project: summary.project,
                                             model: nil, created: 0, updated: 0))
@@ -189,7 +191,7 @@ enum AntigravityParser {
     private static func scan(path: String, summary: Summary?, sourceInstance: String,
                              database: any ParserStateStore) -> (turns: [TurnRecord], session: SessionInfo?, failed: Bool) {
         let cascade = cascadeID(path)
-        let key = watermarkKey(cascade)
+        let key = watermarkKey(cascade, instance: sourceInstance)
         let watermark = Int64(database.setting(key) ?? "") ?? -1
         guard let rows = readGenerations(path: path, after: watermark) else {
             return ([], nil, true)

@@ -17,6 +17,17 @@ final class PopoverBreakdownTests: XCTestCase {
         XCTAssertEqual(entries.count, 2)
     }
 
+    func testDeepSeekFlashAndV41FlashMergeIntoSingleRow() {
+        let entries = PopoverHomeView.modelShareEntries(aggs: [
+            agg("opencode", "deepseek-flash", 120),
+            agg("hermes", "deepseek/deepseek-v4.1-flash", 80),
+            agg("dsh", "deepseek-v4-1-flash", 50),
+        ])
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?.name, "DeepSeek V4.1 Flash")
+        XCTAssertEqual(entries.first?.value, 250)
+    }
+
     func testLongTailFoldsIntoOther() {
         let aggs = (1...8).map { agg("claude", "model-\($0)", Int64($0 * 10)) }
         let entries = PopoverHomeView.modelShareEntries(aggs: aggs, limit: 5)

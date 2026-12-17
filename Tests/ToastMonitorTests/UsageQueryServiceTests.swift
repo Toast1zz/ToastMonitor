@@ -27,6 +27,25 @@ final class UsageQueryServiceTests: XCTestCase {
         super.tearDown()
     }
 
+    func testIdleQueriesReuseRevisionAndFutureUsageAppearsWhenDue() async {
+        let t: Int64 = 1_800_000_000
+        let clock = TestClock(Date(timeIntervalSince1970: Double(t)))
+        service = UsageQueryService(database: database, now: { clock.date })
+        XCTAssertTrue(database.insertTurns([TurnRecord(tool: .codex, sessionID: "future",
+            project: nil, model: "m", ts: t + 1, inputTokens: 123, outputTokens: 0,
+            cacheRead: 0, cacheWrite: 0, cost: 0)]))
+        let before = await loadLight(.init())
+        let idle = await loadLight(.init())
+        XCTAssertEqual(before.revision, idle.revision)
+        let early = await loadDaily(days: 7)
+        XCTAssertTrue(early.isEmpty)
+        clock.date.addTimeInterval(1)
+        let after = await loadLight(.init())
+        XCTAssertNotEqual(before.revision, after.revision)
+        let due = await loadDaily(days: 7)
+        XCTAssertEqual(due.first?.input, 123)
+    }
+
     func testLightCacheInvalidatesForDataVersionAndPeriodConfiguration() async {
         let recent = UsagePeriodConfiguration(mode: .recent, weekStart: .monday)
         let first = await loadLight(recent)

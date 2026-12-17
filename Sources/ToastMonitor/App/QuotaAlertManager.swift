@@ -342,7 +342,7 @@ final class QuotaAlertManager: ObservableObject {
                         guard fireDate > now else { continue }
                         let content = UNMutableNotificationContent()
                         content.title = "Subscription renews tomorrow"
-                        content.body = "\(subscription.name) renews for \(Format.money(subscription.price))"
+                        content.body = "\(subscription.name) renews for \(Self.formattedRenewalPrice(subscription.price, currency: subscription.currency))"
                         content.sound = .default
                         let components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute],
                                                                           from: fireDate)
@@ -352,6 +352,21 @@ final class QuotaAlertManager: ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    static func formattedRenewalPrice(_ price: Double, currency: String) -> String {
+        let code = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if code.isEmpty || code == "USD" {
+            return Format.money(price)
+        }
+        let amount = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), price)
+        switch code {
+        case "CNY", "RMB": return "¥\(amount)"
+        case "EUR": return "€\(amount)"
+        case "GBP": return "£\(amount)"
+        case "JPY": return "¥\(Int(price.rounded()))"
+        default: return "\(code) \(amount)"
         }
     }
 
