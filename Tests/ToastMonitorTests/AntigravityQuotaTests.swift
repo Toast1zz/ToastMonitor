@@ -227,4 +227,21 @@ final class AntigravityParserTests: XCTestCase {
         ])
         XCTAssertEqual(pools.map(\.name), ["Claude", "GPT-OSS", "Flash"])
     }
+
+    func testLastReadingRoundTripsAndRejectsBadData() {
+        let reading = AntigravityQuotaClient.SavedReading(
+            planName: "Google AI Pro",
+            models: [.init(name: "Gemini", remaining: 42.5, resetAt: 1_900_000_000, window: "5h", windowSeconds: 18_000),
+                     .init(name: "Gemini", remaining: 80, resetAt: 1_900_500_000, window: "Weekly")],
+            lastSync: 1_800_000_000)
+        let raw = AntigravityQuotaClient.encode(reading)
+        XCTAssertEqual(AntigravityQuotaClient.decode(raw), reading)
+
+        XCTAssertNil(AntigravityQuotaClient.decode(nil))
+        XCTAssertNil(AntigravityQuotaClient.decode("{}"))
+        XCTAssertNil(AntigravityQuotaClient.decode(AntigravityQuotaClient.encode(
+            .init(planName: nil, models: [], lastSync: 1))), "nothing to show")
+        XCTAssertNil(AntigravityQuotaClient.decode(AntigravityQuotaClient.encode(
+            .init(planName: nil, models: [.init(name: "Gemini", remaining: 150, resetAt: nil)], lastSync: 1))))
+    }
 }
