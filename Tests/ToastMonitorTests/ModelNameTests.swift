@@ -28,6 +28,10 @@ final class ModelNameTests: XCTestCase {
         ("deepseek-flash", "DeepSeek V4.1 Flash"),
         ("glm-5.3-flash", "GLM 5.3 Flash"),
         ("z-ai/glm-5.3-flash", "GLM 5.3 Flash"),
+        ("local/Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002", "Qwen 4 35B A3B"),
+        ("local/Qwen4-35B-A3B-Unbound-IQ3_XXS-00001-of-00002", "Qwen 4 35B A3B"),
+        ("Qwen3.6-35B-A3B-ConfigI-MLX", "Qwen 3.6 35B A3B"),
+        ("deepseek-r1-distill-qwen-1.5b", "DeepSeek R1 Distill Qwen 1.5B"),
         ("zai-org/GLM-5.3", "GLM 5.3"),
         ("grok-4.7", "Grok 4.7"),
         ("grok-4.6", "Grok 4.6"),
@@ -40,7 +44,6 @@ final class ModelNameTests: XCTestCase {
         ("ox-alpha-free", "Ox Alpha Free"),
         // Shapes the rules do not know stay as they were.
         ("hy3", "hy3"),
-        ("Qwen3.6-35B-A3B-ConfigI-MLX", "Qwen3.6-35B-A3B-ConfigI-MLX"),
     ]
 
     func testEveryKnownModelReadsWell() {

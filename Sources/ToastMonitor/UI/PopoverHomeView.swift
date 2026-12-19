@@ -937,7 +937,7 @@ struct PopoverHomeView: View {
         // as Claude's 5h line — a plan with unlimited/no weekly cap simply
         // never sets weeklyPct, so this stays hidden rather than showing 0%.
         let windows = [
-            window("Rolling", state.rollingPct, reset: state.rollingReset.map { state.lastSync + $0 }, duration: 5 * 3600),
+            window("5h", state.rollingPct, reset: state.rollingReset.map { state.lastSync + $0 }, duration: 5 * 3600),
             window("Weekly", state.weeklyPct, reset: state.weeklyReset.map { state.lastSync + $0 }, duration: 7 * 86400),
             window("Monthly", state.monthlyPct, reset: state.monthlyReset.map { state.lastSync + $0 }, duration: 30 * 86400),
         ].compactMap { $0 }

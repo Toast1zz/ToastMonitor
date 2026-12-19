@@ -75,6 +75,14 @@ enum ModelName {
             tokens.removeLast()
         }
         guard !tokens.isEmpty else { return id }
+        // Local weights ("Qwen4-35B-A3B-Unbound-IQ4_XS-00001-of-00002"): the
+        // parameter count ends the official name; fine-tune, quantization and
+        // shard words after it are not part of the model's name.
+        if let first = tokens.indices.dropFirst().first(where: { isParameterCount(tokens[$0]) }) {
+            var end = first
+            while end + 1 < tokens.count, isParameterCount(tokens[end + 1]) { end += 1 }
+            tokens.removeSubrange((end + 1)...)
+        }
 
         // "qwen3.7-plus": split the glued version off a known brand.
         if let glued = splitBrand(tokens[0]) {
@@ -101,6 +109,9 @@ enum ModelName {
                     flushVersion()
                     versionRun = token.first?.isLetter == true ? token.prefix(1).uppercased() + token.dropFirst() : token
                 }
+            } else if isParameterCount(token) {
+                flushVersion()
+                words.append(token.uppercased())
             } else if token.allSatisfy(\.isLetter) {
                 flushVersion()
                 words.append(brands[token]?.display ?? token.prefix(1).uppercased() + token.dropFirst())
@@ -163,6 +174,11 @@ enum ModelName {
         guard trailingModifiers.contains(inner) || isContextWindow(inner) else { return id }
         let prefix = id[..<open].trimmingCharacters(in: .whitespaces)
         return prefix.isEmpty ? id : prefix
+    }
+
+    /// Parameter counts such as `"35b"`, `"1.5b"` or the active-expert `"a3b"`.
+    private static func isParameterCount(_ token: String) -> Bool {
+        token.range(of: #"^a?[0-9]+(\.[0-9]+)?b$"#, options: .regularExpression) != nil
     }
 
     /// Context-window size suffixes such as `"900k"`, `"200k"`, or `"1m"`.
