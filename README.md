@@ -71,7 +71,7 @@ All quotas are built in; no opencode-quota install is needed.
 
 - **Claude** (opt-in, off by default) — 5h, weekly and weekly-Opus windows from `api.anthropic.com/api/oauth/usage`, using the login Claude Code already saved on this Mac. Nothing to paste. The login is read from `~/.claude/.credentials.json` and the `Claude Code-credentials` Keychain item without ever prompting, and ToastMonitor never changes that item. When the login has expired, ToastMonitor starts `claude` once in the background to refresh it, unless macOS has quarantined that `claude` binary (for example right after a Homebrew update); then it asks you to run `claude` in Terminal instead of triggering a Gatekeeper dialog.
 - **Grok** (opt-in) — off on a fresh install; an existing database keeps it on. The weekly pool your Grok plan shares across Grok Chat, Imagine, Build / CLI and Grok Bot, read with the token `grok login` stores in `~/.grok/auth.json` (never copied). Turn it on under `Settings → Accounts`. When the saved token has expired, ToastMonitor may run `grok models` once to renew it. The API still reports some X Subscription plans as "SuperGrok"; add the plan in `Settings → Accounts → Subscriptions` to show its real name.
-- **OpenCode Go** — rolling, weekly and monthly usage from your OpenCode workspace. Paste the workspace and cookie in `Settings → Accounts`, or use `--provision-go`.
+- **OpenCode Go** — rolling, weekly and monthly usage from your OpenCode workspace. Paste the workspace ID and an OpenCode API key in `Settings → Accounts`, or use `--provision-go`.
 - **Codex** (opt-in) — off on a fresh install; an existing database keeps it on. The ChatGPT plan's usage, read with the login Codex keeps in `~/.codex/auth.json` (never copied). Turn it on under `Settings → Accounts`.
 - **Command Code** (experimental) — paste your Studio session cookie in `Settings → Accounts`; it is kept only in the Keychain. The billing endpoint is not a public API and may change.
 - **Antigravity** (on by default) — model quota pools read from the local Antigravity / Gemini app on this Mac. Turn it off under `Settings → Accounts`, or add your Google subscription under `Settings → Accounts → Subscriptions` to show its plan name.
@@ -119,7 +119,7 @@ git commit -am "Publish update manifest for vX.Y.Z" && git push
 ```bash
 # Credentials always come from stdin, never argv
 printf '%s\n' 'sk-or-...' | ToastMonitor.app/Contents/MacOS/ToastMonitor --provision-or-key
-printf '%s\n' 'auth_cookie' | ToastMonitor.app/Contents/MacOS/ToastMonitor --provision-go <workspaceId>
+printf '%s\n' 'sk-...' | ToastMonitor.app/Contents/MacOS/ToastMonitor --provision-go <workspaceId>
 ToastMonitor.app/Contents/MacOS/ToastMonitor --provision-hermes <feedURL>
 ToastMonitor.app/Contents/MacOS/ToastMonitor --clear-or-key
 ```

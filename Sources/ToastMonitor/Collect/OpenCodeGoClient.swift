@@ -1,18 +1,25 @@
 import Foundation
 
-/// OpenCode Go subscription quota.
-/// There is no public quota API — the workspace dashboard page
-/// (https://opencode.ai/workspace/<id>/go) embeds SolidJS SSR hydration
-/// data with rollingUsage / weeklyUsage / monthlyUsage (usagePercent +
-/// resetInSec). We fetch it with the session cookie and parse both the
-/// SSR format and the newer data-slot HTML format.
+/// OpenCode Go subscription quota, from the inference API's usage endpoint
+/// (`GET https://opencode.ai/zen/go/v1/usage`), the same one OpenCode's own
+/// client reads. Authenticated with an OpenCode Console API key as a Bearer
+/// token, scoped to the workspace by `x-opencode-org-id`. A workspace without
+/// a Go subscription answers 403.
 @MainActor
 final class OpenCodeGoClient: ObservableObject {
     static let shared = OpenCodeGoClient()
     nonisolated static let maxWorkspaceIDLength = 128
-    nonisolated static let maxCookieLength = 16_384
-    nonisolated static let maxHTMLLength = 10_000_000
-    nonisolated static let maxHTMLItemLength = 100_000
+    nonisolated static let maxAPIKeyLength = 4_096
+    nonisolated static let maxResponseLength = 1_000_000
+    nonisolated static let usageURL = URL(string: "https://opencode.ai/zen/go/v1/usage")!
+
+    nonisolated static let workspaceAccount = "go-workspace-id"
+    nonisolated static let apiKeyAccount = "go-api-key"
+    /// Earlier builds scraped the dashboard page with a session cookie.
+    nonisolated static let legacyCookieAccount = "go-auth-cookie"
+
+    nonisolated static let notConfiguredError = "Not configured"
+    nonisolated static let apiKeyNeededError = "OpenCode Go now needs an API key; set it up again"
 
     /// Plan caps in USD (from opencode.ai/docs/go).
     nonisolated static let rollingLimitUSD: Double = 12
@@ -35,6 +42,8 @@ final class OpenCodeGoClient: ObservableObject {
         var lastSync: Int64 = 0
     }
 
+    typealias Credentials = (workspaceId: String, apiKey: String)
+
     @Published private(set) var state = State()
     @Published private(set) var configured = false
 
@@ -48,11 +57,13 @@ final class OpenCodeGoClient: ObservableObject {
     private var backoff = RefreshBackoff()
     private let poller = ForegroundPoller()
     private var credentialsLoaded = false
-    private var cachedCredentials: (workspaceId: String, cookie: String)?
+    private var cachedCredentials: Credentials?
     /// Set when a keychain read/write failed with errSecInteractionNotAllowed
     /// (login keychain locked), so refresh() can say so instead of "Not
     /// configured". Reset by a successful provision/clear.
     private var keychainLocked = false
+    /// A workspace is stored but no API key: a cookie-era setup to redo.
+    private var needsAPIKey = false
 
     init(configuration: URLSessionConfiguration? = nil, database: Database = .shared) {
         self.database = database
@@ -61,7 +72,7 @@ final class OpenCodeGoClient: ObservableObject {
         cfg.timeoutIntervalForResource = 40
         cfg.httpCookieStorage = nil
         cfg.httpShouldSetCookies = false
-        // Credential-bearing request (auth cookie) — never follow redirects.
+        // Credential-bearing request (API key) — never follow redirects.
         session = URLSession(configuration: cfg, delegate: redirectBlocker, delegateQueue: nil)
         // Credential lookup may wait for the login/keychain agent. It is
         // loaded asynchronously after the UI has started.
@@ -88,97 +99,61 @@ final class OpenCodeGoClient: ObservableObject {
         return value
     }
 
-    nonisolated static func normalizedCookie(_ raw: String) -> String? {
+    nonisolated static func normalizedAPIKey(_ raw: String) -> String? {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.lowercased().hasPrefix("cookie:") {
-            value = String(value.dropFirst("cookie:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if value.hasPrefix("auth=") {
-            value = String(value.dropFirst("auth=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.lowercased().hasPrefix("bearer ") {
+            value = String(value.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         guard !value.isEmpty,
-              value.count <= maxCookieLength,
-              value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+              value.count <= maxAPIKeyLength,
+              !value.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0)
+                  || CharacterSet.controlCharacters.contains($0) }) else { return nil }
         return value
     }
 
-    /// Credentials live in the Keychain; legacy SQLite values are
-    /// migrated on first read, then erased. Fail closed: when the Keychain
-    /// is unavailable the app reports unconfigured instead of serving
-    /// plaintext SQLite values to live API calls.
-    nonisolated private static func loadCredentials(database: Database) -> (value: (workspaceId: String, cookie: String)?, locked: Bool) {
-        let (wsRead, wsStatus) = KeychainStore.getWithStatus(account: "go-workspace-id")
-        let (ckRead, ckStatus) = KeychainStore.getWithStatus(account: "go-auth-cookie")
-        var ws = wsRead
-        var ck = ckRead
-        var readLocked = KeychainStore.authorizationFailures.contains(wsStatus)
-            || KeychainStore.authorizationFailures.contains(ckStatus)
-        if ws != nil && ck != nil {
-            database.setSetting("go_workspace_id", nil)
-            database.setSetting("go_auth_cookie", nil)
+    /// Credentials live only in the Keychain. Fail closed: when the Keychain
+    /// is unavailable the app reports it instead of guessing.
+    nonisolated private static func loadCredentials(database: Database)
+        -> (value: Credentials?, locked: Bool, needsAPIKey: Bool) {
+        // Plaintext cookies from very old builds are useless now; erase them.
+        if database.setting("go_auth_cookie") != nil { database.setSetting("go_auth_cookie", nil) }
+        let (wsRead, wsStatus) = KeychainStore.getWithStatus(account: workspaceAccount)
+        let (keyRead, keyStatus) = KeychainStore.getWithStatus(account: apiKeyAccount)
+        let locked = KeychainStore.authorizationFailures.contains(wsStatus)
+            || KeychainStore.authorizationFailures.contains(keyStatus)
+        guard let ws = wsRead.flatMap(Self.normalizedWorkspaceID) else {
+            return (nil, locked, false)
         }
-        if ws == nil || ck == nil {
-            let legacyWS = database.setting("go_workspace_id")
-            let legacyCK = database.setting("go_auth_cookie")
-            if let legacyWS, let legacyCK,
-               let normalizedWS = Self.normalizedWorkspaceID(legacyWS),
-               let normalizedCK = Self.normalizedCookie(legacyCK) {
-                let wsWrite = KeychainStore.setWithStatus(normalizedWS, account: "go-workspace-id")
-                let ckWrite = wsWrite.ok
-                    ? KeychainStore.setWithStatus(normalizedCK, account: "go-auth-cookie")
-                    : (ok: false, status: wsWrite.status)
-                if wsWrite.ok && ckWrite.ok {
-                    database.setSetting("go_workspace_id", nil)
-                    database.setSetting("go_auth_cookie", nil)
-                    database.setSetting("go_cred_storage", "keychain")
-                    ws = normalizedWS
-                    ck = normalizedCK
-                    readLocked = false
-                } else {
-                    database.setSetting("go_cred_storage", "keychain-unavailable")
-                    let writeLocked = KeychainStore.authorizationFailures.contains(wsWrite.status)
-                        || KeychainStore.authorizationFailures.contains(ckWrite.status)
-                    return (nil, readLocked || writeLocked)
-                }
-            } else if legacyWS != nil || legacyCK != nil {
-                // Keychain unavailable or invalid legacy data: treat as
-                // unconfigured. Plaintext stays as a recovery copy but is
-                // never used for requests.
-                database.setSetting("go_cred_storage", "keychain-unavailable")
-                return (nil, readLocked)
-            }
+        guard let key = keyRead.flatMap(Self.normalizedAPIKey) else {
+            let needsAPIKey = !locked && keyStatus == errSecItemNotFound
+            if needsAPIKey { _ = KeychainStore.delete(account: legacyCookieAccount) }
+            return (nil, locked, needsAPIKey)
         }
-        guard let ws = ws.flatMap(Self.normalizedWorkspaceID),
-              let ck = ck.flatMap(Self.normalizedCookie) else {
-            // Nothing usable: genuinely unconfigured, or the keychain is
-            // locked (reads then return nil indistinguishably). Remember the
-            // lock so the error message is actionable.
-            return (nil, readLocked)
-        }
-        return ((ws, ck), false)
+        return ((ws, key), false, false)
     }
 
-    nonisolated private static func writeProvisionToKeychain(workspaceID: String, authCookie: String) -> (ok: Bool, locked: Bool) {
-        let (oldWorkspace, oldWSStatus) = KeychainStore.getWithStatus(account: "go-workspace-id")
-        let (oldCookie, oldCKStatus) = KeychainStore.getWithStatus(account: "go-auth-cookie")
-        let wsWrite = KeychainStore.setWithStatus(workspaceID, account: "go-workspace-id", allowPrompt: true)
-        let ckWrite = wsWrite.ok
-            ? KeychainStore.setWithStatus(authCookie, account: "go-auth-cookie", allowPrompt: true)
+    nonisolated private static func writeProvisionToKeychain(workspaceID: String, apiKey: String) -> (ok: Bool, locked: Bool) {
+        let (oldWorkspace, oldWSStatus) = KeychainStore.getWithStatus(account: workspaceAccount)
+        let (oldKey, oldKeyStatus) = KeychainStore.getWithStatus(account: apiKeyAccount)
+        let wsWrite = KeychainStore.setWithStatus(workspaceID, account: workspaceAccount, allowPrompt: true)
+        let keyWrite = wsWrite.ok
+            ? KeychainStore.setWithStatus(apiKey, account: apiKeyAccount, allowPrompt: true)
             : (ok: false, status: errSecSuccess)
-        if wsWrite.ok && ckWrite.ok {
+        if wsWrite.ok && keyWrite.ok {
+            _ = KeychainStore.delete(account: legacyCookieAccount)
             return (true, false)
         }
         let locked = KeychainStore.authorizationFailures.contains(wsWrite.status)
-            || (!wsWrite.ok ? false : KeychainStore.authorizationFailures.contains(ckWrite.status))
+            || (!wsWrite.ok ? false : KeychainStore.authorizationFailures.contains(keyWrite.status))
         if let oldWorkspace {
-            _ = KeychainStore.setWithStatus(oldWorkspace, account: "go-workspace-id")
+            _ = KeychainStore.setWithStatus(oldWorkspace, account: workspaceAccount)
         } else if wsWrite.ok && oldWSStatus == errSecItemNotFound {
-            _ = KeychainStore.delete(account: "go-workspace-id")
+            _ = KeychainStore.delete(account: workspaceAccount)
         }
-        if let oldCookie {
-            _ = KeychainStore.setWithStatus(oldCookie, account: "go-auth-cookie")
-        } else if ckWrite.ok && oldCKStatus == errSecItemNotFound {
-            _ = KeychainStore.delete(account: "go-auth-cookie")
+        if let oldKey {
+            _ = KeychainStore.setWithStatus(oldKey, account: apiKeyAccount)
+        } else if keyWrite.ok && oldKeyStatus == errSecItemNotFound {
+            _ = KeychainStore.delete(account: apiKeyAccount)
         }
         return (false, locked)
     }
@@ -186,58 +161,60 @@ final class OpenCodeGoClient: ObservableObject {
     /// Stores only in Keychain. A locked/unavailable Keychain is an explicit
     /// provisioning failure; do not create a plaintext SQLite fallback.
     @discardableResult
-    func provision(workspaceId: String, cookie: String) -> Bool {
+    func provision(workspaceId: String, apiKey: String) -> Bool {
         guard let workspaceID = Self.normalizedWorkspaceID(workspaceId),
-              let authCookie = Self.normalizedCookie(cookie) else {
+              let key = Self.normalizedAPIKey(apiKey) else {
             configured = false
-            state.error = "Invalid workspaceId or cookie"
+            state.error = "Invalid workspace ID or API key"
             return false
         }
         invalidateInFlight()
-        let outcome = Self.writeProvisionToKeychain(workspaceID: workspaceID, authCookie: authCookie)
-        return applyProvisionOutcome(outcome, workspaceID: workspaceID, authCookie: authCookie)
+        let outcome = Self.writeProvisionToKeychain(workspaceID: workspaceID, apiKey: key)
+        return applyProvisionOutcome(outcome, workspaceID: workspaceID, apiKey: key)
     }
 
     @discardableResult
-    func provisionAsync(workspaceId: String, cookie: String) async -> Bool {
+    func provisionAsync(workspaceId: String, apiKey: String) async -> Bool {
         guard let workspaceID = Self.normalizedWorkspaceID(workspaceId),
-              let authCookie = Self.normalizedCookie(cookie) else {
+              let key = Self.normalizedAPIKey(apiKey) else {
             configured = false
-            state.error = "Invalid workspaceId or cookie"
+            state.error = "Invalid workspace ID or API key"
             return false
         }
         invalidateInFlight()
         let outcome = await Task.detached(priority: .userInitiated) {
-            Self.writeProvisionToKeychain(workspaceID: workspaceID, authCookie: authCookie)
+            Self.writeProvisionToKeychain(workspaceID: workspaceID, apiKey: key)
         }.value
-        return applyProvisionOutcome(outcome, workspaceID: workspaceID, authCookie: authCookie)
+        return applyProvisionOutcome(outcome, workspaceID: workspaceID, apiKey: key)
     }
 
     private func applyProvisionOutcome(_ outcome: (ok: Bool, locked: Bool),
-                                       workspaceID: String, authCookie: String) -> Bool {
+                                       workspaceID: String, apiKey: String) -> Bool {
         guard outcome.ok else {
             configured = false
             keychainLocked = outcome.locked
             state.error = outcome.locked
-                ? "Keychain locked or access denied; cookie was not saved"
-                : "Keychain write failed — cookie not saved"
+                ? "Keychain locked or access denied; API key was not saved"
+                : "Keychain write failed — API key not saved"
             return false
         }
-        writeSettingAsync("go_workspace_id", nil)
-        writeSettingAsync("go_auth_cookie", nil)
-        writeSettingAsync("go_cred_storage", "keychain")
         keychainLocked = false
-        cachedCredentials = (workspaceID, authCookie)
+        needsAPIKey = false
+        cachedCredentials = (workspaceID, apiKey)
         credentialsLoaded = true
         configured = true
         state.error = nil
+        writeSettingAsync("go_workspace_id", nil)
+        writeSettingAsync("go_auth_cookie", nil)
+        writeSettingAsync("go_cred_storage", nil)
         return true
     }
 
     nonisolated private static func deleteKeychainCredentials() -> Bool {
-        let deletedWorkspace = KeychainStore.delete(account: "go-workspace-id", allowPrompt: true)
-        let deletedCookie = KeychainStore.delete(account: "go-auth-cookie", allowPrompt: true)
-        return deletedWorkspace && deletedCookie
+        let deletedWorkspace = KeychainStore.delete(account: workspaceAccount, allowPrompt: true)
+        let deletedKey = KeychainStore.delete(account: apiKeyAccount, allowPrompt: true)
+        _ = KeychainStore.delete(account: legacyCookieAccount, allowPrompt: true)
+        return deletedWorkspace && deletedKey
     }
 
     @discardableResult
@@ -273,8 +250,9 @@ final class OpenCodeGoClient: ObservableObject {
         credentialsLoaded = true
         configured = false
         keychainLocked = false
+        needsAPIKey = false
         var cleared = State()
-        cleared.error = "Not configured"
+        cleared.error = Self.notConfiguredError
         state = cleared
     }
 
@@ -300,6 +278,12 @@ final class OpenCodeGoClient: ObservableObject {
         }
     }
 
+    private var unconfiguredError: String {
+        if keychainLocked { return "Keychain locked or access denied" }
+        if needsAPIKey { return Self.apiKeyNeededError }
+        return Self.notConfiguredError
+    }
+
     func refresh(force: Bool = false) {
         guard !inFlight else { return }
         if force {
@@ -314,7 +298,7 @@ final class OpenCodeGoClient: ObservableObject {
                 inFlight = false
                 configured = false
                 var cleared = State()
-                cleared.error = keychainLocked ? "Keychain locked or access denied" : "Not configured"
+                cleared.error = unconfiguredError
                 state = cleared
                 return
             }
@@ -332,6 +316,7 @@ final class OpenCodeGoClient: ObservableObject {
                 guard let self, self.refreshGeneration == generation else { return }
                 let creds = loaded.value
                 self.keychainLocked = loaded.locked
+                self.needsAPIKey = loaded.needsAPIKey
                 self.cachedCredentials = creds
                 guard let creds else {
                     // Never freeze credentialsLoaded = true while Keychain is locked;
@@ -340,7 +325,7 @@ final class OpenCodeGoClient: ObservableObject {
                     self.inFlight = false
                     self.configured = false
                     var cleared = State()
-                    cleared.error = self.keychainLocked ? "Keychain locked or access denied" : "Not configured"
+                    cleared.error = self.unconfiguredError
                     self.state = cleared
                     return
                 }
@@ -350,7 +335,7 @@ final class OpenCodeGoClient: ObservableObject {
         }
     }
 
-    private func refresh(with creds: (workspaceId: String, cookie: String)) {
+    private func refresh(with creds: Credentials) {
         refreshGeneration &+= 1
         let generation = refreshGeneration
         configured = true
@@ -360,21 +345,14 @@ final class OpenCodeGoClient: ObservableObject {
         // snapshot whole, so the popover row never flashes Loading. A failed
         // response still sets `error`, which the UI shows first.
 
-        let url = "https://opencode.ai/workspace/\(creds.workspaceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? creds.workspaceId)/go"
-        guard let u = URL(string: url) else {
-            inFlight = false
-            state.isLoading = false
-            state.error = "Invalid URL"
-            return
-        }
-        var req = URLRequest(url: u)
+        var req = URLRequest(url: Self.usageURL)
         req.httpMethod = "GET"
-        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Gecko/20100101 Firefox/148.0", forHTTPHeaderField: "User-Agent")
-        req.setValue("text/html", forHTTPHeaderField: "Accept")
-        req.setValue("auth=\(creds.cookie)", forHTTPHeaderField: "Cookie")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("Bearer \(creds.apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue(creds.workspaceId, forHTTPHeaderField: "x-opencode-org-id")
 
         redirectBlocker.boundedDataTask(in: session, request: req,
-                                        maxBytes: Self.maxHTMLLength) { [weak self] data, resp, err in
+                                        maxBytes: Self.maxResponseLength) { [weak self] data, resp, err in
             DispatchQueue.main.async {
                 guard let self else { return }
                 guard self.refreshGeneration == generation else { return }
@@ -382,16 +360,6 @@ final class OpenCodeGoClient: ObservableObject {
                 self.state.isLoading = false
                 if let err {
                     self.state.error = err.localizedDescription
-                    self.backoff.failed()
-                    return
-                }
-                guard let data else {
-                    self.state.error = "Empty response"
-                    self.backoff.failed()
-                    return
-                }
-                guard data.count <= Self.maxHTMLLength else {
-                    self.state.error = "Response too large (>10MB)"
                     self.backoff.failed()
                     return
                 }
@@ -405,53 +373,44 @@ final class OpenCodeGoClient: ObservableObject {
                     self.backoff.failed()
                     return
                 }
-                // Reject oversized responses from the header before buffering.
-                if http.expectedContentLength > 10_000_000 {
-                    self.state.error = "Response too large (>10MB)"
+                switch http.statusCode {
+                case 200: break
+                case 401:
+                    self.state.error = "API key rejected (HTTP 401)"
+                    self.backoff.failed()
+                    return
+                case 403:
+                    self.state.error = "OpenCode Go unavailable: no Go subscription or API key lacks workspace access (HTTP 403)"
+                    self.backoff.failed()
+                    return
+                default:
+                    self.state.error = "HTTP \(http.statusCode)"
                     self.backoff.failed()
                     return
                 }
-                guard http.statusCode == 200 else {
-                    self.state.error = (http.statusCode == 401 || http.statusCode == 403)
-                        ? "Cookie expired, reconfigure needed (HTTP \(http.statusCode))"
-                        : "HTTP \(http.statusCode)"
+                let now = Date()
+                guard let data, data.count <= Self.maxResponseLength,
+                      let usage = Self.parse(data, now: now) else {
+                    self.state.error = "Unexpected usage response"
                     self.backoff.failed()
                     return
                 }
-                if let mime = http.mimeType,
-                   !mime.contains("html") && !mime.contains("json") && !mime.contains("text") {
-                    self.state.error = "Non-web response (\(mime))"
-                    self.backoff.failed()
-                    return
-                }
-                guard let html = String(data: data, encoding: .utf8) else {
-                    self.state.error = "Failed to parse response"
-                    self.backoff.failed()
-                    return
-                }
-                let parsed = Self.parse(html)
-                guard let parsed, parsed.0 != nil || parsed.1 != nil || parsed.2 != nil else {
-                    self.state.error = "No usage data found (page structure may have changed)"
-                    self.backoff.failed()
-                    return
-                }
-                self.state.rollingPct = parsed.0?.pct
-                self.state.rollingReset = parsed.0?.reset
-                self.state.weeklyPct = parsed.1?.pct
-                self.state.weeklyReset = parsed.1?.reset
-                self.state.monthlyPct = parsed.2?.pct
-                self.state.monthlyReset = parsed.2?.reset
-                self.state.lastOK = Int64(Date().timeIntervalSince1970)
+                self.state.rollingPct = usage.rolling.pct
+                self.state.rollingReset = usage.rolling.reset
+                self.state.weeklyPct = usage.weekly.pct
+                self.state.weeklyReset = usage.weekly.reset
+                self.state.monthlyPct = usage.monthly.pct
+                self.state.monthlyReset = usage.monthly.reset
+                self.state.lastOK = Int64(now.timeIntervalSince1970)
                 // Only a successful fetch advances the sync clock;
                 // otherwise the UI could show "just synced" over an error.
-                self.state.lastSync = Int64(Date().timeIntervalSince1970)
+                self.state.lastSync = Int64(now.timeIntervalSince1970)
                 self.state.error = nil
                 self.backoff.succeeded()
                 self.persist()
             }
         }.resume()
     }
-
 
     private func persist() {
         let s = state
@@ -466,124 +425,49 @@ final class OpenCodeGoClient: ObservableObject {
         }
     }
 
-    nonisolated private static func hasDisallowedControl(_ value: String) -> Bool {
-        let allowed = CharacterSet(charactersIn: "\t\n\r")
-        return value.unicodeScalars.contains {
-            CharacterSet.controlCharacters.contains($0) && !allowed.contains($0)
-        }
-    }
     // MARK: - Parsing
 
-    struct WindowUsage {
+    struct WindowUsage: Equatable {
         let pct: Double
+        /// Seconds until the window resets, from the fetch time.
         let reset: Int64
     }
-    /// Returns (rolling, weekly, monthly).
-    nonisolated static func parse(_ html: String) -> (WindowUsage?, WindowUsage?, WindowUsage?)? {
-        guard html.count <= maxHTMLLength, !hasDisallowedControl(html) else { return nil }
-        let rolling = parseWindow(html, key: "rollingUsage")
-        let weekly = parseWindow(html, key: "weeklyUsage")
-        let monthly = parseWindow(html, key: "monthlyUsage")
-        if rolling == nil && weekly == nil && monthly == nil { return nil }
-        return (rolling, weekly, monthly)
+
+    struct Usage: Equatable {
+        let rolling: WindowUsage
+        let weekly: WindowUsage
+        let monthly: WindowUsage
     }
 
-    nonisolated private static let numberPattern = "(-?\\d+(?:\\.\\d+)?)"
-    nonisolated private static func boundedPercent(_ raw: Double) -> Double? {
-        guard raw.isFinite, raw >= 0, raw <= 100 else { return nil }
-        return raw
-    }
-    nonisolated private static func boundedReset(_ raw: Double) -> Int64? {
-        guard raw.isFinite, raw >= 0, raw <= 366 * 86400 else { return nil }
-        return Int64(raw)
-    }
-
-    /// SolidJS SSR hydration: `rollingUsage:$R[12]={usagePercent:3,resetInSec:8655}`
-    /// (field order varies — try both).
-    nonisolated private static func parseWindow(_ html: String, key: String) -> WindowUsage? {
-        let pctFirst = try? NSRegularExpression(
-            pattern: "\(key):\\$R\\[\\d+\\]=\\{[^}]*usagePercent:\(numberPattern)[^}]*resetInSec:\(numberPattern)[^}]*\\}")
-        let resetFirst = try? NSRegularExpression(
-            pattern: "\(key):\\$R\\[\\d+\\]=\\{[^}]*resetInSec:\(numberPattern)[^}]*usagePercent:\(numberPattern)[^}]*\\}")
-
-        if let m = pctFirst?.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-           let r1 = Range(m.range(at: 1), in: html),
-           let r2 = Range(m.range(at: 2), in: html),
-           let pct = Double(html[r1]),
-           let reset = Double(html[r2]),
-           let boundedPct = boundedPercent(pct),
-           let boundedReset = boundedReset(reset) {
-            return WindowUsage(pct: boundedPct, reset: boundedReset)
-        }
-        if let m = resetFirst?.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-           let r1 = Range(m.range(at: 1), in: html),
-           let r2 = Range(m.range(at: 2), in: html),
-           let reset = Double(html[r1]),
-           let pct = Double(html[r2]),
-           let boundedPct = boundedPercent(pct),
-           let boundedReset = boundedReset(reset) {
-            return WindowUsage(pct: boundedPct, reset: boundedReset)
-        }
-
-        // Newer data-slot HTML format fallback.
-        let slotLabel = ["rolling": "rolling usage", "weekly": "weekly usage", "monthly": "monthly usage"]
-            .first(where: { key.lowercased().hasPrefix($0.key) })?.value
-        if let label = slotLabel {
-            return parseDataSlot(html, label: label)
-        }
-        return nil
+    /// `{"usage":{"rolling":{"status":"ok","percent":42,"resetsAt":"2026-10-24T17:00:00.000Z"},
+    /// "weekly":{…},"monthly":{…}}}`. All three windows are required.
+    nonisolated static func parse(_ data: Data, now: Date = Date()) -> Usage? {
+        guard data.count <= maxResponseLength,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let usage = root["usage"] as? [String: Any],
+              let rolling = window(usage["rolling"], now: now),
+              let weekly = window(usage["weekly"], now: now),
+              let monthly = window(usage["monthly"], now: now) else { return nil }
+        return Usage(rolling: rolling, weekly: weekly, monthly: monthly)
     }
 
-    nonisolated private static func parseDataSlot(_ html: String, label: String) -> WindowUsage? {
-        let items = html.components(separatedBy: "data-slot=\"usage-item\"")
-        for item in items.dropFirst().prefix(256) {
-            guard item.count <= maxHTMLItemLength else { continue }
-            // Locate this item's own label first, then search value/reset
-            // only in the region AFTER it. Searching the whole item can pair
-            // a sibling label's value (e.g. an embedded "monthly usage" block
-            // inside a "weekly usage" item) with the wrong reset.
-            guard let labelRange = item.range(of: "data-slot=\"usage-label\">\(label)",
-                                              options: [.caseInsensitive]) else { continue }
-            let afterLabel = NSRange(labelRange.upperBound..., in: item)
-            let valueRe = try? NSRegularExpression(pattern: "data-slot=\"usage-value\">[^0-9]*(\\d+(?:\\.\\d+)?)")
-            let resetRe = try? NSRegularExpression(pattern: "data-slot=\"(reset-time|reset-now)\">([\\s\\S]*?)<\\/span>")
-            guard let vm = valueRe?.firstMatch(in: item, range: afterLabel),
-                  let valueRange = Range(vm.range(at: 1), in: item),
-                  let pct = Double(item[valueRange]),
-                  let pct = boundedPercent(pct) else { continue }
-            guard let rm = resetRe?.firstMatch(in: item, range: afterLabel),
-                  let resetRange = Range(rm.range(at: 2), in: item) else { continue }
-            var resetText = item[resetRange]
-                .replacingOccurrences(of: "<!--$-->", with: "")
-                .replacingOccurrences(of: "<!--/-->", with: "")
-            resetText = resetText.replacingOccurrences(of: "Resets?\\s*in\\s*", with: "", options: .regularExpression)
-            let reset = Self.parseHumanDuration(resetText.trimmingCharacters(in: .whitespacesAndNewlines))
-            guard let boundedReset = boundedReset(Double(reset)) else { continue }
-            return WindowUsage(pct: pct, reset: boundedReset)
-        }
-        return nil
+    nonisolated private static func window(_ raw: Any?, now: Date) -> WindowUsage? {
+        guard let dict = raw as? [String: Any],
+              let pct = (dict["percent"] as? NSNumber)?.doubleValue,
+              pct.isFinite, pct >= 0,
+              let resetsAt = resetDate(dict["resetsAt"]) else { return nil }
+        let seconds = max(0, resetsAt.timeIntervalSince(now))
+        guard seconds <= 366 * 86_400 else { return nil }
+        return WindowUsage(pct: min(pct, 100), reset: Int64(seconds.rounded()))
     }
 
-    /// "1 hour 56 minutes" / "6 days 2 hours" / "26 days 17 hours" -> seconds.
-    nonisolated static func parseHumanDuration(_ text: String) -> Int64 {
-        guard text.count <= 256, !hasDisallowedControl(text) else { return -1 }
-        let t = text.lowercased().trimmingCharacters(in: .whitespaces)
-        if t.range(of: #"\bnow\b"#, options: .regularExpression) != nil { return 0 }
-        var total = 0.0
-        var matched = false
-        if let v = firstNumber(t, unit: "day") { total += v * 86400; matched = true }
-        if let v = firstNumber(t, unit: "hour") { total += v * 3600; matched = true }
-        if let v = firstNumber(t, unit: "minute") { total += v * 60; matched = true }
-        if let v = firstNumber(t, unit: "second") { total += v; matched = true }
-        guard matched, total.isFinite, total >= 0, total <= 366 * 86400 else { return -1 }
-        return Int64(total)
-    }
-
-    nonisolated private static func firstNumber(_ text: String, unit: String) -> Double? {
-        let re = try? NSRegularExpression(pattern: "(\\d+(?:\\.\\d+)?)\\s*\(unit)s?")
-        guard let m = re?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let r = Range(m.range(at: 1), in: text),
-              let v = Double(text[r]) else { return nil }
-        return v
+    nonisolated private static func resetDate(_ raw: Any?) -> Date? {
+        guard let text = raw as? String, text.count <= 64 else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: text) { return date }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: text)
     }
 }

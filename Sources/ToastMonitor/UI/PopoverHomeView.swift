@@ -918,12 +918,10 @@ struct PopoverHomeView: View {
         // instead of being replaced.
         var staleBadge: String?
         if !goClient.configured {
-            // A locked/re-authorized Keychain reads back exactly like
-            // "never configured" from credentials() — surface which one it
-            // actually is instead of always saying "Not configured", or a
-            // real credentials loss looks identical to a rebuild-triggered
-            // Keychain re-auth prompt that never happened.
-            status = (state.error?.localizedCaseInsensitiveContains("keychain") == true) ? "Keychain locked" : "Not configured"
+            // A locked Keychain or a cookie-era setup that now needs an API key
+            // must stay visible as a specific error instead of collapsing into
+            // the generic "Not configured" label.
+            status = AccountConnection.openCodeGoRowStatus(configured: goClient.configured, error: state.error)
         } else if let remaining {
             status = "\(Int(remaining))% monthly left"
             resetSuffix = resetText(state.monthlyReset.map { state.lastSync + $0 })

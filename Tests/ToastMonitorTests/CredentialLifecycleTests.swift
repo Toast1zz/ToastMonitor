@@ -161,7 +161,7 @@ final class CredentialLifecycleTests: XCTestCase {
         var pending: CredentialResponseProtocol?
         CredentialResponseProtocol.handler = { pending = $0 }
         let client = OpenCodeGoClient(configuration: configuration, database: database)
-        XCTAssertTrue(client.provision(workspaceId: "test-workspace", cookie: "test-cookie"))
+        XCTAssertTrue(client.provision(workspaceId: "test-workspace", apiKey: "sk-test"))
         client.refresh()
         try await wait { pending != nil }
         client.clear()
@@ -175,7 +175,7 @@ final class CredentialLifecycleTests: XCTestCase {
     func testGoDeleteFailureKeepsConfiguredCredentials() {
         let (database, configuration) = fixture()
         let client = OpenCodeGoClient(configuration: configuration, database: database)
-        XCTAssertTrue(client.provision(workspaceId: "test-workspace", cookie: "test-cookie"))
+        XCTAssertTrue(client.provision(workspaceId: "test-workspace", apiKey: "sk-test"))
         KeychainStore.deleteImpl = { _, _ in errSecAuthFailed }
         client.clear()
         XCTAssertTrue(client.configured)
@@ -195,22 +195,22 @@ final class CredentialLifecycleTests: XCTestCase {
                 }
                 return (errSecSuccess, "old-workspace")
             }
-            return (errSecSuccess, "old-cookie")
+            return (errSecSuccess, "sk-old")
         }
         var paths: [String] = []
         CredentialResponseProtocol.handler = { request in
-            paths.append(request.request.url!.path)
+            paths.append(request.request.value(forHTTPHeaderField: "x-opencode-org-id") ?? "")
             request.respond("failure", status: 500)
         }
         let client = OpenCodeGoClient(configuration: configuration, database: database)
         client.refresh()
         await fulfillment(of: [started], timeout: 2)
-        XCTAssertTrue(client.provision(workspaceId: "new-workspace", cookie: "new-cookie"))
+        XCTAssertTrue(client.provision(workspaceId: "new-workspace", apiKey: "sk-new"))
         client.refresh()
         release.signal()
         try await wait { !paths.isEmpty }
         try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(paths, ["/workspace/new-workspace/go"])
+        XCTAssertEqual(paths, ["new-workspace"])
     }
 
     func testCommandCodeClearDiscardsPendingResponse() async throws {

@@ -18,7 +18,7 @@ final class NetworkBoundaryTests: XCTestCase {
         XCTAssertGreaterThan(OpenRouterClient.maxAPIKeyLength, 0)
         XCTAssertLessThanOrEqual(OpenRouterClient.maxAPIKeyLength, 4_096)
         XCTAssertGreaterThan(OpenCodeGoClient.maxWorkspaceIDLength, 0)
-        XCTAssertGreaterThan(OpenCodeGoClient.maxCookieLength, OpenCodeGoClient.maxWorkspaceIDLength)
+        XCTAssertGreaterThan(OpenCodeGoClient.maxAPIKeyLength, OpenCodeGoClient.maxWorkspaceIDLength)
     }
 
     func testAccountCreditsFallsBackToRegularKey() {
@@ -118,54 +118,6 @@ final class NetworkBoundaryTests: XCTestCase {
             done.fulfill()
         }
         wait(for: [done], timeout: 5)
-    }
-
-    // CLIENT-6a: SolidJS SSR hydration format.
-    func testOpenCodeGoParsesSSRHydrationFormat() {
-        let html = "<script>self.__ssr={rollingUsage:$R[12]={usagePercent:3,resetInSec:8655},weeklyUsage:$R[13]={usagePercent:10,resetInSec:604799}}</script>"
-        let parsed = OpenCodeGoClient.parse(html)
-        XCTAssertEqual(parsed?.0?.pct, 3)
-        XCTAssertEqual(parsed?.0?.reset, 8_655)
-        XCTAssertEqual(parsed?.1?.pct, 10)
-        XCTAssertEqual(parsed?.1?.reset, 604_799)
-    }
-
-    // CLIENT-6b: data-slot HTML format with a monthly usage item.
-    func testOpenCodeGoDataSlotMonthlyFormat() {
-        let html = """
-        <div data-slot="usage-item">
-          <span data-slot="usage-label">monthly usage</span>
-          <span data-slot="usage-value">42% used</span>
-          <span data-slot="reset-time">Resets in 5 days 3 hours</span>
-        </div>
-        """
-        let parsed = OpenCodeGoClient.parse(html)
-        XCTAssertEqual(parsed?.2?.pct, 42)
-        XCTAssertEqual(parsed?.2?.reset, Int64(5 * 86_400 + 3 * 3_600))
-    }
-
-    // CLIENT-6c: when one usage-item embeds a sibling label block, each label
-    // must pair with the value/reset that FOLLOWS it — never the sibling's.
-    func testOpenCodeGoDataSlotPairsExactLabelValue() {
-        let html = """
-        <div data-slot="usage-item">
-          <span data-slot="usage-label">weekly usage</span>
-          <span data-slot="usage-value">10% used</span>
-          <span data-slot="reset-time">Resets in 1 day 2 hours</span>
-          <div>
-            <span data-slot="usage-label">monthly usage</span>
-            <span data-slot="usage-value">42% used</span>
-            <span data-slot="reset-time">Resets in 5 days 3 hours</span>
-          </div>
-        </div>
-        """
-        let parsed = OpenCodeGoClient.parse(html)
-        XCTAssertEqual(parsed?.1?.pct, 10)
-        XCTAssertEqual(parsed?.1?.reset, Int64(86_400 + 2 * 3_600))
-        // Old code searched the whole item and paired monthly with the
-        // weekly item's 10% / 1d2h; the label-anchored search must find 42%.
-        XCTAssertEqual(parsed?.2?.pct, 42)
-        XCTAssertEqual(parsed?.2?.reset, Int64(5 * 86_400 + 3 * 3_600))
     }
 
     // CLIENT-5: the remote watermark is diagnostic-only and persists just the

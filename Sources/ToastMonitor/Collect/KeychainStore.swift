@@ -193,7 +193,9 @@ enum KeychainStore {
     /// protected only by a compile-time password constant, so leaving it
     /// behind would keep credentials readable by any local process.
     static func migrateLegacyVaultIfNeeded() {
-        let accounts = ["or-keys", "go-workspace-id", "go-auth-cookie"]
+        // The cookie-era OpenCode Go session is obsolete now that Go uses API
+        // keys; drop it instead of copying it into the login Keychain.
+        let accounts = ["or-keys", "go-workspace-id"]
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ToastMonitor", isDirectory: true)
         let path = dir.appendingPathComponent("toastmonitor.keychain").path
