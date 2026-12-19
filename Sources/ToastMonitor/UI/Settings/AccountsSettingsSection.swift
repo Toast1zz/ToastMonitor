@@ -497,6 +497,11 @@ struct AccountsSettingsSection: View {
         let ws = goWS.trimmed
         let key = goKey.trimmed
         guard !busyKeys.contains("go") else { return }
+        guard OpenCodeGoClient.normalizedWorkspaceID(ws) != nil,
+              OpenCodeGoClient.normalizedAPIKey(key) != nil else {
+            message["go"] = ("Invalid workspace ID or API key", true)
+            return
+        }
         busyKeys.insert("go")
         Task { @MainActor in
             defer { busyKeys.remove("go") }

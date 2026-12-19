@@ -164,8 +164,9 @@ final class OpenCodeGoClient: ObservableObject {
     func provision(workspaceId: String, apiKey: String) -> Bool {
         guard let workspaceID = Self.normalizedWorkspaceID(workspaceId),
               let key = Self.normalizedAPIKey(apiKey) else {
-            configured = false
-            state.error = "Invalid workspace ID or API key"
+            // Rejected input stores nothing, so leave the current connection
+            // state alone: an error here would surface an unconfigured
+            // account as a failed one.
             return false
         }
         invalidateInFlight()
@@ -177,8 +178,9 @@ final class OpenCodeGoClient: ObservableObject {
     func provisionAsync(workspaceId: String, apiKey: String) async -> Bool {
         guard let workspaceID = Self.normalizedWorkspaceID(workspaceId),
               let key = Self.normalizedAPIKey(apiKey) else {
-            configured = false
-            state.error = "Invalid workspace ID or API key"
+            // Rejected input stores nothing, so leave the current connection
+            // state alone: an error here would surface an unconfigured
+            // account as a failed one.
             return false
         }
         invalidateInFlight()

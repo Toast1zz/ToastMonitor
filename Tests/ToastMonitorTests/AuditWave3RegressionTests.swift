@@ -94,6 +94,22 @@ final class AuditWave3RegressionTests: XCTestCase {
     }
 
     @MainActor
+    func testOpenCodeGoInvalidProvisionLeavesUnconfiguredAccountHidden() {
+        var writes = 0
+        KeychainStore.readImpl = { _, _ in (errSecItemNotFound, nil) }
+        KeychainStore.writeImpl = { _, _, _ in writes += 1; return errSecSuccess }
+        KeychainStore.deleteImpl = { _, _ in errSecSuccess }
+        let client = OpenCodeGoClient(database: db)
+        XCTAssertFalse(client.provision(workspaceId: "wrk_123", apiKey: "sk-abc def"))
+        XCTAssertEqual(writes, 0)
+        XCTAssertFalse(client.configured)
+        XCTAssertNil(client.state.error)
+        XCTAssertFalse(AccountConnection.openCodeGo(configured: client.configured,
+                                                    lastSync: client.state.lastSync,
+                                                    error: client.state.error))
+    }
+
+    @MainActor
     func testOpenCodeGoConnectionStateAndStatusLabels() {
         XCTAssertTrue(AccountConnection.openCodeGo(configured: true, lastSync: 0, error: nil))
         XCTAssertTrue(AccountConnection.openCodeGo(configured: false, lastSync: 0, error: OpenCodeGoClient.apiKeyNeededError))
