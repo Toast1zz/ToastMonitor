@@ -42,6 +42,38 @@ enum OpenCodeParser {
         let timeUpdated: Int64
     }
 
+    /// OpenCode 2.x keeps sessions in `session_v2`, with the same ids and
+    /// totals as the `session` table it migrated them from, and newer
+    /// databases have no `session` table. While both exist an older OpenCode
+    /// may still write `session`, so read both and keep each session's
+    /// latest row.
+    static func sessionSource(_ db: OpaquePointer) -> String? {
+        var stmt: OpaquePointer?
+        let sql = "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_v2', 'session');"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        var names = Set<String>()
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let name = SQLiteText.column(stmt, 0) { names.insert(name) }
+        }
+        switch (names.contains("session"), names.contains("session_v2")) {
+        case (true, true):
+            let columns = """
+            id, title, directory, model, cost, tokens_input, tokens_output, tokens_reasoning,
+            tokens_cache_read, tokens_cache_write, time_created, time_updated
+            """
+            // SQLite fills the bare columns from the row holding MAX().
+            return """
+            (SELECT id, title, directory, model, cost, tokens_input, tokens_output, tokens_reasoning,
+                    tokens_cache_read, tokens_cache_write, time_created, MAX(time_updated) AS time_updated
+             FROM (SELECT \(columns) FROM session UNION ALL SELECT \(columns) FROM session_v2) GROUP BY id)
+            """
+        case (true, false): return "session"
+        case (false, true): return "session_v2"
+        case (false, false): return nil
+        }
+    }
+
     /// Rows at or after `watermark` (raw `time_updated`). A prepare failure is
     /// reported and does not advance the watermark.
     private static func forEachRow(since watermark: Int64, database: any ParserStateStore,
@@ -52,11 +84,15 @@ enum OpenCodeParser {
             return (0, watermark, true)
         }
         defer { sqlite3_close(db) }
+        guard let source = sessionSource(db) else {
+            // A fresh database before its first session has no table yet.
+            return (0, watermark, false)
+        }
         var stmt: OpaquePointer?
         let sql = """
         SELECT id, COALESCE(title,''), COALESCE(directory,''), model, cost,
                tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
-               time_created, time_updated FROM session WHERE time_updated >= ? ORDER BY time_updated ASC;
+               time_created, time_updated FROM \(source) WHERE time_updated >= ? ORDER BY time_updated ASC;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             database.noteScanProblem("OpenCode database could not be read")

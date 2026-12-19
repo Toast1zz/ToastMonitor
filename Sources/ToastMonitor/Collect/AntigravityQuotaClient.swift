@@ -27,10 +27,13 @@ final class AntigravityQuotaClient: ObservableObject {
     nonisolated static let summaryPath = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
     nonisolated static let enabledSettingKey = "antigravity_quota_enabled"
     nonisolated static let notRunning = "Antigravity isn't running"
+    /// The last reading, so it survives a ToastMonitor restart while
+    /// Antigravity is closed and has no server to ask.
+    nonisolated static let lastReadingSettingKey = "antigravity_quota_last"
 
     /// One limit of one model group. `remaining` is 0…100; `name` is the
     /// group ("Gemini", "Argon", "Others"); `window` is "5h" or "Weekly".
-    struct ModelQuota: Equatable {
+    struct ModelQuota: Equatable, Codable {
         var name: String
         var families: [String] = []
         let remaining: Double
@@ -44,6 +47,25 @@ final class AntigravityQuotaClient: ObservableObject {
     struct Snapshot: Equatable {
         var planName: String?
         var models: [ModelQuota] = []
+    }
+
+    struct SavedReading: Codable, Equatable {
+        var planName: String?
+        var models: [ModelQuota]
+        var lastSync: Int64
+    }
+
+    nonisolated static func encode(_ reading: SavedReading) -> String? {
+        (try? JSONEncoder().encode(reading)).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    nonisolated static func decode(_ raw: String?) -> SavedReading? {
+        guard let raw, raw.utf8.count <= 256 * 1024,
+              let reading = try? JSONDecoder().decode(SavedReading.self, from: Data(raw.utf8)),
+              reading.lastSync > 0, !reading.models.isEmpty,
+              reading.models.allSatisfy({ $0.remaining.isFinite && (0...100).contains($0.remaining) })
+        else { return nil }
+        return reading
     }
 
     struct State {
@@ -169,6 +191,7 @@ final class AntigravityQuotaClient: ObservableObject {
         }
         guard enabled, !started else { return }
         started = true
+        restoreLastReading()
         refresh()
         poller.start(onWake: { [weak self] in
             MainActor.assumeIsolated {
@@ -356,6 +379,15 @@ final class AntigravityQuotaClient: ObservableObject {
         }
     }
 
+    /// Shows the last saved reading until Antigravity answers again.
+    private func restoreLastReading() {
+        guard !isDemo, state.lastSync == 0,
+              let saved = Self.decode(Database.shared.setting(Self.lastReadingSettingKey)) else { return }
+        state.planName = saved.planName
+        state.models = saved.models
+        state.lastSync = saved.lastSync
+    }
+
     private func apply(_ snapshot: Snapshot) {
         state.planName = snapshot.planName ?? state.planName
         state.models = snapshot.models
@@ -363,6 +395,12 @@ final class AntigravityQuotaClient: ObservableObject {
         state.lastSync = ts
         state.error = nil
         backoff.succeeded()
+        if !isDemo, !snapshot.models.isEmpty,
+           let saved = Self.encode(SavedReading(planName: state.planName, models: snapshot.models, lastSync: ts)) {
+            DispatchQueue.global(qos: .utility).async {
+                _ = Database.shared.setSetting(Self.lastReadingSettingKey, saved)
+            }
+        }
         let samples: [QuotaCycleEstimator.Sample] = snapshot.models.map { model in
             .init(source: "antigravity", windowKey: model.label, ts: ts,
                   usedPct: min(max(100 - model.remaining, 0), 100),

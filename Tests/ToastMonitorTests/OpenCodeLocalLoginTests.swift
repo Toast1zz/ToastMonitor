@@ -142,7 +142,7 @@ final class OpenCodeLocalLoginTests: XCTestCase {
     @MainActor
     func testExpiringTokenIsRenewedByOpenCodeThenReread() async throws {
         let lock = NSLock()
-        var renewed = false
+        let renewed = LockedBox(false)
         var tokens: [String] = []
         let body = Data(usageJSON.utf8)
         LocalLoginMockURLProtocol.handler = { request in
@@ -153,15 +153,13 @@ final class OpenCodeLocalLoginTests: XCTestCase {
         let client = OpenCodeGoClient(
             configuration: session(), database: db,
             localLogin: {
-                lock.withLock {
-                    renewed
+                renewed.value
                         ? OpenCodeLocalLogin.Login(workspaceID: "w", token: "at-new",
                                                    expires: Date().addingTimeInterval(3600), usageURL: url)
                         : OpenCodeLocalLogin.Login(workspaceID: "w", token: "at-old",
                                                    expires: Date().addingTimeInterval(-60), usageURL: url)
-                }
             },
-            renewLocalLogin: { lock.withLock { renewed = true }; return .completed })
+            renewLocalLogin: { renewed.value = true; return .completed })
         client.refresh()
         try await waitUntil { client.state.lastOK > 0 || client.state.error != nil }
         XCTAssertNil(client.state.error)
@@ -189,12 +187,11 @@ final class OpenCodeLocalLoginTests: XCTestCase {
 
     @MainActor
     func testRejectedLocalTokenIsRenewedOnNextAttempt() async throws {
-        let lock = NSLock()
-        var renewals = 0
-        var status = 401
+        let renewals = LockedBox(0)
+        let status = LockedBox(401)
         let body = Data(usageJSON.utf8)
         LocalLoginMockURLProtocol.handler = { _ in
-            let code = lock.withLock { status }
+            let code = status.value
             return (code, ["Content-Type": "application/json"], code == 200 ? body : Data())
         }
         let url = URL(string: "https://opencode.ai/zen/go/v1/usage")!
@@ -202,16 +199,16 @@ final class OpenCodeLocalLoginTests: XCTestCase {
                                              expires: Date().addingTimeInterval(3600), usageURL: url)
         let client = OpenCodeGoClient(configuration: session(), database: db,
                                       localLogin: { login },
-                                      renewLocalLogin: { lock.withLock { renewals += 1; status = 200 }; return .completed })
+                                      renewLocalLogin: { renewals.value += 1; status.value = 200; return .completed })
         client.refresh()
         try await waitUntil { client.state.error != nil }
         XCTAssertEqual(client.state.error, OpenCodeGoClient.localLoginExpiredError)
-        XCTAssertEqual(lock.withLock { renewals }, 0)
+        XCTAssertEqual(renewals.value, 0)
 
         client.refresh(force: true)
         try await waitUntil { client.state.lastOK > 0 }
         XCTAssertNil(client.state.error)
-        XCTAssertEqual(lock.withLock { renewals }, 1)
+        XCTAssertEqual(renewals.value, 1)
     }
 
     @MainActor
@@ -236,6 +233,16 @@ final class OpenCodeLocalLoginTests: XCTestCase {
         try await waitUntil { client.state.lastOK > 0 || client.state.error != nil }
         XCTAssertFalse(client.usesLocalLogin)
         XCTAssertEqual(lock.withLock { seen }?.value(forHTTPHeaderField: "x-opencode-org-id"), "wrk_pasted")
+    }
+}
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
     }
 }
 

@@ -45,6 +45,43 @@ final class OpenCodeInitialUsageTests: XCTestCase {
         return turns
     }
 
+    private let sessionColumns = """
+        (id TEXT PRIMARY KEY, title TEXT, directory TEXT, model TEXT, cost REAL,
+         tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+         tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_created INTEGER, time_updated INTEGER)
+        """
+
+    func testReadsSessionV2WhenTheOldTableIsGone() {
+        execute("DROP TABLE session; CREATE TABLE session_v2\(sessionColumns);")
+        execute("INSERT INTO session_v2 VALUES('v2', '', '', 'gpt-4o', 0.1, 10,0,0,0,0,1790000000,1790000001);")
+        scan()
+        XCTAssertEqual(database.turns(sessionTool: "opencode", sessionID: "v2").reduce(Int64(0)) { $0 + $1.input }, 10)
+    }
+
+    func testFreshDatabaseWithoutSessionsIsNotAnError() {
+        execute("DROP TABLE session; CREATE TABLE credential(id TEXT);")
+        XCTAssertTrue(OpenCodeParser.scan(database: database).turns.isEmpty)
+        XCTAssertEqual(database.turnCount(), 0)
+    }
+
+    func testBothTablesKeepEachSessionsLatestRowOnce() {
+        execute("CREATE TABLE session_v2\(sessionColumns);")
+        // Migrated copy in both tables, older than the live row in `session`.
+        execute("INSERT INTO session VALUES('shared', '', '', 'gpt-4o', 0.3, 30,0,0,0,0,1790000000,1790000005);")
+        execute("INSERT INTO session_v2 VALUES('shared', '', '', 'gpt-4o', 0.2, 20,0,0,0,0,1790000000,1790000003);")
+        // Written only by an older OpenCode, or only by the new one.
+        execute("INSERT INTO session VALUES('old-only', '', '', 'gpt-4o', 0.1, 5,0,0,0,0,1790000000,1790000004);")
+        execute("INSERT INTO session_v2 VALUES('new-only', '', '', 'gpt-4o', 0.1, 7,0,0,0,0,1790000000,1790000006);")
+        scan()
+        scan()
+        func input(_ id: String) -> Int64 {
+            database.turns(sessionTool: "opencode", sessionID: id).reduce(Int64(0)) { $0 + $1.input }
+        }
+        XCTAssertEqual(input("shared"), 30)
+        XCTAssertEqual(input("old-only"), 5)
+        XCTAssertEqual(input("new-only"), 7)
+    }
+
     func testReadOnlyInitialUsageImportsOnceAndContinuesGrowing() {
         execute("INSERT INTO session VALUES('read', '', '', 'gpt-4o', 0.2, 0,0,0,100,0,1790000000,1790000001);")
         scan()
