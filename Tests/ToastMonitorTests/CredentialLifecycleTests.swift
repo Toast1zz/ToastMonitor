@@ -160,7 +160,7 @@ final class CredentialLifecycleTests: XCTestCase {
         let (database, configuration) = fixture()
         var pending: CredentialResponseProtocol?
         CredentialResponseProtocol.handler = { pending = $0 }
-        let client = OpenCodeGoClient(configuration: configuration, database: database)
+        let client = OpenCodeGoClient(configuration: configuration, database: database, localLogin: { nil }, renewLocalLogin: { .throttled })
         XCTAssertTrue(client.provision(workspaceId: "test-workspace", apiKey: "sk-test"))
         client.refresh()
         try await wait { pending != nil }
@@ -174,7 +174,7 @@ final class CredentialLifecycleTests: XCTestCase {
 
     func testGoDeleteFailureKeepsConfiguredCredentials() {
         let (database, configuration) = fixture()
-        let client = OpenCodeGoClient(configuration: configuration, database: database)
+        let client = OpenCodeGoClient(configuration: configuration, database: database, localLogin: { nil }, renewLocalLogin: { .throttled })
         XCTAssertTrue(client.provision(workspaceId: "test-workspace", apiKey: "sk-test"))
         KeychainStore.deleteImpl = { _, _ in errSecAuthFailed }
         client.clear()
@@ -202,7 +202,7 @@ final class CredentialLifecycleTests: XCTestCase {
             paths.append(request.request.value(forHTTPHeaderField: "x-opencode-org-id") ?? "")
             request.respond("failure", status: 500)
         }
-        let client = OpenCodeGoClient(configuration: configuration, database: database)
+        let client = OpenCodeGoClient(configuration: configuration, database: database, localLogin: { nil }, renewLocalLogin: { .throttled })
         client.refresh()
         await fulfillment(of: [started], timeout: 2)
         XCTAssertTrue(client.provision(workspaceId: "new-workspace", apiKey: "sk-new"))

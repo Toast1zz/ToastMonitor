@@ -62,7 +62,7 @@ final class AuditWave3RegressionTests: XCTestCase {
             deletedLock.lock(); deleted.append(account); deletedLock.unlock()
             return errSecSuccess
         }
-        let client = OpenCodeGoClient(database: db)
+        let client = OpenCodeGoClient(database: db, localLogin: { nil }, renewLocalLogin: { .throttled })
         client.refresh()
         for _ in 0..<40 where client.state.error == nil {
             try await Task.sleep(nanoseconds: 50_000_000)
@@ -81,7 +81,7 @@ final class AuditWave3RegressionTests: XCTestCase {
         XCTAssertTrue(db.setSetting("go_workspace_id", "wrk_old"))
         XCTAssertTrue(db.setSetting("go_auth_cookie", "old-cookie"))
         XCTAssertTrue(db.setSetting("go_cred_storage", "keychain-unavailable"))
-        let client = OpenCodeGoClient(database: db)
+        let client = OpenCodeGoClient(database: db, localLogin: { nil }, renewLocalLogin: { .throttled })
         XCTAssertTrue(client.provision(workspaceId: "wrk_new", apiKey: "sk-new"))
         for _ in 0..<50 {
             if db.setting("go_workspace_id") == nil, db.setting("go_auth_cookie") == nil,
@@ -99,7 +99,7 @@ final class AuditWave3RegressionTests: XCTestCase {
         KeychainStore.readImpl = { _, _ in (errSecItemNotFound, nil) }
         KeychainStore.writeImpl = { _, _, _ in writes += 1; return errSecSuccess }
         KeychainStore.deleteImpl = { _, _ in errSecSuccess }
-        let client = OpenCodeGoClient(database: db)
+        let client = OpenCodeGoClient(database: db, localLogin: { nil }, renewLocalLogin: { .throttled })
         XCTAssertFalse(client.provision(workspaceId: "wrk_123", apiKey: "sk-abc def"))
         XCTAssertEqual(writes, 0)
         XCTAssertFalse(client.configured)
@@ -146,7 +146,7 @@ final class AuditWave3RegressionTests: XCTestCase {
             return errSecSuccess
         }
 
-        let client = OpenCodeGoClient(database: db)
+        let client = OpenCodeGoClient(database: db, localLogin: { nil }, renewLocalLogin: { .throttled })
         XCTAssertFalse(client.provision(workspaceId: "wrk_123", apiKey: "sk-abc"))
         XCTAssertFalse(deleteCalls.contains("go-workspace-id"),
                        "rollback must never delete an existing item that failed to read due to lock/auth")
@@ -169,7 +169,7 @@ final class AuditWave3RegressionTests: XCTestCase {
             let json = #"{"usage":{"rolling":{"status":"ok","percent":5,"resetsAt":"\#(resets)"},"weekly":{"status":"ok","percent":5,"resetsAt":"\#(resets)"},"monthly":{"status":"ok","percent":5,"resetsAt":"\#(resets)"}}}"#
             return (200, ["Content-Type": "application/json"], Data(json.utf8))
         }
-        let lockedClient = OpenCodeGoClient(configuration: cfg, database: db)
+        let lockedClient = OpenCodeGoClient(configuration: cfg, database: db, localLogin: { nil }, renewLocalLogin: { .throttled })
         lockedClient.refresh()
         try await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertFalse(lockedClient.configured)
@@ -204,7 +204,7 @@ final class AuditWave3RegressionTests: XCTestCase {
         Wave3MockURLProtocol.handler = { _ in
             (403, ["Content-Type": "application/json"], Data(#"{"error":"forbidden"}"#.utf8))
         }
-        let client = OpenCodeGoClient(configuration: cfg, database: db)
+        let client = OpenCodeGoClient(configuration: cfg, database: db, localLogin: { nil }, renewLocalLogin: { .throttled })
         client.refresh()
         for _ in 0..<50 where client.state.error == nil {
             try await Task.sleep(nanoseconds: 20_000_000)
