@@ -138,10 +138,13 @@ struct AccountsSettingsSection: View {
             }
             account("go", "OpenCode Go", symbol: "g.circle.fill", color: ToolKind.opencode.color,
                     status: goStatus) {
-                credentials(configured: goClient.configured,
-                            canClear: AccountConnection.openCodeGo,
-                            label: "Workspace",
-                            change: { showGoForm = true }, clear: { pendingClear = .openCodeGo })
+                // The OpenCode login on this Mac needs nothing set up here.
+                if !goClient.usesLocalLogin {
+                    credentials(configured: goClient.configured,
+                                canClear: AccountConnection.openCodeGo,
+                                label: "Workspace",
+                                change: { showGoForm = true }, clear: { pendingClear = .openCodeGo })
+                }
             }
             account("codex", "Codex", symbol: ToolKind.codex.symbol, color: ToolKind.codex.color,
                     status: codexStatus) {

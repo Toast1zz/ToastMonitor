@@ -20,6 +20,7 @@ final class OpenCodeGoClient: ObservableObject {
 
     nonisolated static let notConfiguredError = "Not configured"
     nonisolated static let apiKeyNeededError = "OpenCode Go now needs an API key; set it up again"
+    nonisolated static let localLoginExpiredError = "OpenCode login expired; sign in again with opencode auth login"
 
     /// Plan caps in USD (from opencode.ai/docs/go).
     nonisolated static let rollingLimitUSD: Double = 12
@@ -64,9 +65,20 @@ final class OpenCodeGoClient: ObservableObject {
     private var keychainLocked = false
     /// A workspace is stored but no API key: a cookie-era setup to redo.
     private var needsAPIKey = false
+    /// Quota comes from the OpenCode login saved on this Mac, not pasted
+    /// credentials; there is nothing of ToastMonitor's to clear.
+    @Published private(set) var usesLocalLogin = false
+    /// The last request with the local login got a 401.
+    private var renewLocalLogin = false
+    private let localLoginLoader: @Sendable () -> OpenCodeLocalLogin.Login?
+    private let localLoginRenewer: @Sendable () -> CLIRenewalOutcome
 
-    init(configuration: URLSessionConfiguration? = nil, database: Database = .shared) {
+    init(configuration: URLSessionConfiguration? = nil, database: Database = .shared,
+         localLogin: @escaping @Sendable () -> OpenCodeLocalLogin.Login? = { OpenCodeLocalLogin.load() },
+         renewLocalLogin: @escaping @Sendable () -> CLIRenewalOutcome = { OpenCodeCLIRefresher.refresh() }) {
         self.database = database
+        self.localLoginLoader = localLogin
+        self.localLoginRenewer = renewLocalLogin
         let cfg = configuration ?? URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 40
@@ -256,6 +268,8 @@ final class OpenCodeGoClient: ObservableObject {
         var cleared = State()
         cleared.error = Self.notConfiguredError
         state = cleared
+        // An OpenCode login saved on this Mac takes over from the pasted one.
+        refresh(force: true)
     }
 
     private func invalidateInFlight() {
@@ -296,15 +310,12 @@ final class OpenCodeGoClient: ObservableObject {
         if backoff.isWaiting { return }
         inFlight = true
         if credentialsLoaded {
-            guard let cachedCredentials else {
-                inFlight = false
-                configured = false
-                var cleared = State()
-                cleared.error = unconfiguredError
-                state = cleared
-                return
+            if let cachedCredentials {
+                fetch(workspaceID: cachedCredentials.workspaceId, token: cachedCredentials.apiKey,
+                      url: Self.usageURL, localLogin: false)
+            } else {
+                refreshFromLocalLogin()
             }
-            refresh(with: cachedCredentials)
             return
         }
         let generation = refreshGeneration
@@ -316,14 +327,42 @@ final class OpenCodeGoClient: ObservableObject {
             let loaded = Self.loadCredentials(database: database)
             Task { @MainActor [weak self] in
                 guard let self, self.refreshGeneration == generation else { return }
-                let creds = loaded.value
                 self.keychainLocked = loaded.locked
                 self.needsAPIKey = loaded.needsAPIKey
-                self.cachedCredentials = creds
-                guard let creds else {
-                    // Never freeze credentialsLoaded = true while Keychain is locked;
-                    // unlocking later must automatically re-read.
-                    self.credentialsLoaded = !loaded.locked
+                self.cachedCredentials = loaded.value
+                // Never freeze credentialsLoaded = true while Keychain is locked;
+                // unlocking later must automatically re-read.
+                self.credentialsLoaded = loaded.value != nil || !loaded.locked
+                if let creds = loaded.value {
+                    self.fetch(workspaceID: creds.workspaceId, token: creds.apiKey,
+                               url: Self.usageURL, localLogin: false)
+                } else {
+                    self.refreshFromLocalLogin()
+                }
+            }
+        }
+    }
+
+    /// No credentials were pasted: use the OpenCode login saved on this Mac.
+    /// Read again on every refresh because OpenCode rotates the token.
+    private func refreshFromLocalLogin() {
+        let generation = refreshGeneration
+        let renewFirst = renewLocalLogin
+        let loadLogin = localLoginLoader
+        let renew = localLoginRenewer
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var login = loadLogin()
+            var renewal: CLIRenewalOutcome?
+            if let current = login, renewFirst || current.isExpiring() {
+                renewal = renew()
+                login = loadLogin()
+            }
+            let renewed = renewal
+            let result = login
+            Task { @MainActor [weak self] in
+                guard let self, self.refreshGeneration == generation else { return }
+                guard let result else {
+                    self.usesLocalLogin = false
                     self.inFlight = false
                     self.configured = false
                     var cleared = State()
@@ -331,15 +370,29 @@ final class OpenCodeGoClient: ObservableObject {
                     self.state = cleared
                     return
                 }
-                self.credentialsLoaded = true
-                self.refresh(with: creds)
+                self.usesLocalLogin = true
+                self.needsAPIKey = false
+                if renewed == .completed { self.renewLocalLogin = false }
+                // Still expired after OpenCode had its chance: it could not
+                // renew, so only a new sign-in helps.
+                if result.isExpiring() {
+                    self.inFlight = false
+                    self.configured = true
+                    self.state.isLoading = false
+                    self.state.error = Self.localLoginExpiredError
+                    self.backoff.failed()
+                    return
+                }
+                self.fetch(workspaceID: result.workspaceID, token: result.token,
+                           url: result.usageURL, localLogin: true)
             }
         }
     }
 
-    private func refresh(with creds: Credentials) {
+    private func fetch(workspaceID: String, token: String, url: URL, localLogin: Bool) {
         refreshGeneration &+= 1
         let generation = refreshGeneration
+        if !localLogin { usesLocalLogin = false }
         configured = true
         state.isLoading = true
         state.error = nil
@@ -347,11 +400,11 @@ final class OpenCodeGoClient: ObservableObject {
         // snapshot whole, so the popover row never flashes Loading. A failed
         // response still sets `error`, which the UI shows first.
 
-        var req = URLRequest(url: Self.usageURL)
+        var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("Bearer \(creds.apiKey)", forHTTPHeaderField: "Authorization")
-        req.setValue(creds.workspaceId, forHTTPHeaderField: "x-opencode-org-id")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue(workspaceID, forHTTPHeaderField: "x-opencode-org-id")
 
         redirectBlocker.boundedDataTask(in: session, request: req,
                                         maxBytes: Self.maxResponseLength) { [weak self] data, resp, err in
@@ -378,11 +431,20 @@ final class OpenCodeGoClient: ObservableObject {
                 switch http.statusCode {
                 case 200: break
                 case 401:
-                    self.state.error = "API key rejected (HTTP 401)"
+                    if localLogin {
+                        // A token revoked before its expiry: let OpenCode
+                        // renew it on the next attempt.
+                        self.renewLocalLogin = true
+                        self.state.error = Self.localLoginExpiredError
+                    } else {
+                        self.state.error = "API key rejected (HTTP 401)"
+                    }
                     self.backoff.failed()
                     return
                 case 403:
-                    self.state.error = "OpenCode Go unavailable: no Go subscription or API key lacks workspace access (HTTP 403)"
+                    self.state.error = localLogin
+                        ? "OpenCode Go unavailable: this OpenCode workspace has no Go subscription (HTTP 403)"
+                        : "OpenCode Go unavailable: no Go subscription or API key lacks workspace access (HTTP 403)"
                     self.backoff.failed()
                     return
                 default:
