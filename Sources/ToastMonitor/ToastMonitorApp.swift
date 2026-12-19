@@ -241,7 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if args.contains("--probe-vault") {
             // Exercise every credential read used during a normal launch.
             // Report presence and latency only; never write key material.
-            let accounts = ["or-keys", "go-workspace-id", "go-auth-cookie"]
+            let accounts = ["or-keys", "go-workspace-id", "go-api-key"]
             let lines = accounts.map { account in
                 let started = CFAbsoluteTimeGetCurrent()
                 let present = KeychainStore.get(account: account) != nil
@@ -286,7 +286,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if args.contains("--clear-go") {
             Database.shared.open()
             let deleted = [KeychainStore.delete(account: "go-workspace-id", allowPrompt: true),
-                           KeychainStore.delete(account: "go-auth-cookie", allowPrompt: true)]
+                           KeychainStore.delete(account: "go-api-key", allowPrompt: true)]
+            _ = KeychainStore.delete(account: "go-auth-cookie", allowPrompt: true)
             guard !deleted.contains(false) else {
                 print("go clear failed: Keychain delete failed, credentials are still stored")
                 exit(1)
@@ -318,11 +319,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             Database.shared.open()
             let workspaceID = args[flag + 1]
-            guard let cookie = readSecretFromStdin("OpenCode Go auth cookie (stdin):") else {
-                print("go provision failed: empty cookie")
+            guard let key = readSecretFromStdin("OpenCode Go API key (stdin):") else {
+                print("go provision failed: empty API key")
                 exit(1)
             }
-            if OpenCodeGoClient.shared.provision(workspaceId: workspaceID, cookie: cookie) {
+            if OpenCodeGoClient.shared.provision(workspaceId: workspaceID, apiKey: key) {
                 OpenCodeGoClient.shared.flushSettings()
                 print("go provisioned")
                 exit(0)

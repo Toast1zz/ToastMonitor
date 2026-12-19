@@ -17,10 +17,56 @@ enum AccountConnection {
                 || quota.state.lastSync > 0 || quota.state.error != nil)
     }
 
+    enum OpenCodeGoState: Equatable {
+        case connected
+        case keychainLocked
+        case needsAPIKey
+        case failed
+        case notConfigured
+
+        var isConnected: Bool {
+            switch self {
+            case .connected, .keychainLocked, .needsAPIKey, .failed: return true
+            case .notConfigured: return false
+            }
+        }
+    }
+
+    static func openCodeGoState(configured: Bool, error: String?) -> OpenCodeGoState {
+        if configured {
+            return error == nil ? .connected : .failed
+        }
+        guard let error, error != OpenCodeGoClient.notConfiguredError else { return .notConfigured }
+        if error == OpenCodeGoClient.apiKeyNeededError { return .needsAPIKey }
+        if error.localizedCaseInsensitiveContains("keychain") { return .keychainLocked }
+        return .failed
+    }
+
+    static func openCodeGo(configured: Bool, lastSync: Int64, error: String?) -> Bool {
+        openCodeGoState(configured: configured, error: error).isConnected || lastSync > 0
+    }
+
+    static func openCodeGoRowStatus(configured: Bool, error: String?) -> String {
+        switch openCodeGoState(configured: configured, error: error) {
+        case .keychainLocked: return "Keychain locked"
+        case .needsAPIKey: return "API key needed"
+        case .failed: return "Error"
+        case .notConfigured, .connected: return "Not configured"
+        }
+    }
+
+    static func openCodeGoSettingsStatus(configured: Bool, error: String?) -> String {
+        switch openCodeGoState(configured: configured, error: error) {
+        case .connected: return "Connected"
+        case .needsAPIKey: return "API key needed"
+        case .keychainLocked, .failed: return "Error"
+        case .notConfigured: return "Not connected"
+        }
+    }
+
     static var openCodeGo: Bool {
         let client = OpenCodeGoClient.shared
-        let keychainLocked = client.state.error?.localizedCaseInsensitiveContains("keychain") == true
-        return client.configured || keychainLocked || client.state.lastSync > 0
+        return openCodeGo(configured: client.configured, lastSync: client.state.lastSync, error: client.state.error)
     }
 
     static func codex(subscriptions: [Database.Subscription], now: Date = Date()) -> Bool {

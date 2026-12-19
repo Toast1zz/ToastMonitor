@@ -27,12 +27,108 @@ final class AuditWave3RegressionTests: XCTestCase {
         super.tearDown()
     }
 
-    func testOpenCodeGoCookieNormalizationAndHumanDurationParsing() {
-        XCTAssertEqual(OpenCodeGoClient.normalizedCookie("auth=Fe26.2**abc"), "Fe26.2**abc")
-        XCTAssertEqual(OpenCodeGoClient.normalizedCookie("Cookie: auth=Fe26.2**abc"), "Fe26.2**abc")
-        XCTAssertEqual(OpenCodeGoClient.parseHumanDuration("unknown format"), -1)
-        XCTAssertEqual(OpenCodeGoClient.parseHumanDuration("Resets now"), 0)
-        XCTAssertEqual(OpenCodeGoClient.parseHumanDuration("2 hours 30 minutes"), 9000)
+    func testOpenCodeGoAPIKeyNormalization() {
+        XCTAssertEqual(OpenCodeGoClient.normalizedAPIKey("  sk-abc\n"), "sk-abc")
+        XCTAssertEqual(OpenCodeGoClient.normalizedAPIKey("Bearer sk-abc"), "sk-abc")
+        XCTAssertNil(OpenCodeGoClient.normalizedAPIKey("sk-a bc"))
+        XCTAssertNil(OpenCodeGoClient.normalizedAPIKey(""))
+    }
+
+    func testOpenCodeGoParsesUsageEndpoint() {
+        let now = ISO8601DateFormatter().date(from: "2026-10-24T12:00:00Z")!
+        let json = #"""
+        {"usage":{"rolling":{"status":"ok","percent":42,"resetsAt":"2026-10-24T17:00:00.000Z"},
+                  "weekly":{"status":"ok","percent":18.5,"resetsAt":"2026-10-27T12:00:00Z"},
+                  "monthly":{"status":"rate-limited","percent":100,"resetsAt":"2026-10-23T00:00:00.000Z"}}}
+        """#
+        let usage = OpenCodeGoClient.parse(Data(json.utf8), now: now)
+        XCTAssertEqual(usage?.rolling, .init(pct: 42, reset: 5 * 3_600))
+        XCTAssertEqual(usage?.weekly, .init(pct: 18.5, reset: 3 * 86_400))
+        XCTAssertEqual(usage?.monthly, .init(pct: 100, reset: 0), "a past reset clamps to now")
+        XCTAssertNil(OpenCodeGoClient.parse(Data(#"{"usage":{"rolling":{"percent":1,"resetsAt":"2026-10-24T17:00:00Z"}}}"#.utf8), now: now))
+        XCTAssertNil(OpenCodeGoClient.parse(Data("<html></html>".utf8), now: now))
+    }
+
+    @MainActor
+    func testOpenCodeGoCookieEraSetupAsksForAPIKeyAndDropsLegacyCookie() async throws {
+        var deleted: [String] = []
+        let deletedLock = NSLock()
+        KeychainStore.readImpl = { account, _ in
+            if account == "go-workspace-id" { return (errSecSuccess, "wrk_old") }
+            if account == "go-auth-cookie" { return (errSecSuccess, "Fe26.2**old") }
+            return (errSecItemNotFound, nil)
+        }
+        KeychainStore.deleteImpl = { account, _ in
+            deletedLock.lock(); deleted.append(account); deletedLock.unlock()
+            return errSecSuccess
+        }
+        let client = OpenCodeGoClient(database: db)
+        client.refresh()
+        for _ in 0..<40 where client.state.error == nil {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertFalse(client.configured)
+        XCTAssertEqual(client.state.error, OpenCodeGoClient.apiKeyNeededError)
+        let removed = deletedLock.withLock { deleted }
+        XCTAssertTrue(removed.contains("go-auth-cookie"), "cookie-era setup must drop the obsolete Keychain cookie")
+    }
+
+    @MainActor
+    func testOpenCodeGoProvisionClearsLegacySQLiteSettings() async throws {
+        KeychainStore.readImpl = { _, _ in (errSecItemNotFound, nil) }
+        KeychainStore.writeImpl = { _, _, _ in errSecSuccess }
+        KeychainStore.deleteImpl = { _, _ in errSecSuccess }
+        XCTAssertTrue(db.setSetting("go_workspace_id", "wrk_old"))
+        XCTAssertTrue(db.setSetting("go_auth_cookie", "old-cookie"))
+        XCTAssertTrue(db.setSetting("go_cred_storage", "keychain-unavailable"))
+        let client = OpenCodeGoClient(database: db)
+        XCTAssertTrue(client.provision(workspaceId: "wrk_new", apiKey: "sk-new"))
+        for _ in 0..<50 {
+            if db.setting("go_workspace_id") == nil, db.setting("go_auth_cookie") == nil,
+               db.setting("go_cred_storage") == nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNil(db.setting("go_workspace_id"))
+        XCTAssertNil(db.setting("go_auth_cookie"))
+        XCTAssertNil(db.setting("go_cred_storage"))
+    }
+
+    @MainActor
+    func testOpenCodeGoInvalidProvisionLeavesUnconfiguredAccountHidden() {
+        var writes = 0
+        KeychainStore.readImpl = { _, _ in (errSecItemNotFound, nil) }
+        KeychainStore.writeImpl = { _, _, _ in writes += 1; return errSecSuccess }
+        KeychainStore.deleteImpl = { _, _ in errSecSuccess }
+        let client = OpenCodeGoClient(database: db)
+        XCTAssertFalse(client.provision(workspaceId: "wrk_123", apiKey: "sk-abc def"))
+        XCTAssertEqual(writes, 0)
+        XCTAssertFalse(client.configured)
+        XCTAssertNil(client.state.error)
+        XCTAssertFalse(AccountConnection.openCodeGo(configured: client.configured,
+                                                    lastSync: client.state.lastSync,
+                                                    error: client.state.error))
+    }
+
+    @MainActor
+    func testOpenCodeGoConnectionStateAndStatusLabels() {
+        XCTAssertTrue(AccountConnection.openCodeGo(configured: true, lastSync: 0, error: nil))
+        XCTAssertTrue(AccountConnection.openCodeGo(configured: false, lastSync: 0, error: OpenCodeGoClient.apiKeyNeededError))
+        XCTAssertTrue(AccountConnection.openCodeGo(configured: false, lastSync: 0, error: "Keychain locked or access denied"))
+        XCTAssertTrue(AccountConnection.openCodeGo(configured: false, lastSync: 120, error: OpenCodeGoClient.notConfiguredError))
+        XCTAssertFalse(AccountConnection.openCodeGo(configured: false, lastSync: 0, error: OpenCodeGoClient.notConfiguredError))
+        XCTAssertFalse(AccountConnection.openCodeGo(configured: false, lastSync: 0, error: nil))
+
+        XCTAssertEqual(AccountConnection.openCodeGoState(configured: false, error: OpenCodeGoClient.apiKeyNeededError), .needsAPIKey)
+        XCTAssertEqual(AccountConnection.openCodeGoState(configured: false, error: "Keychain locked or access denied"), .keychainLocked)
+        XCTAssertEqual(AccountConnection.openCodeGoState(configured: false, error: OpenCodeGoClient.notConfiguredError), .notConfigured)
+        XCTAssertEqual(AccountConnection.openCodeGoState(configured: true, error: "API key rejected (HTTP 401)"), .failed)
+
+        XCTAssertEqual(AccountConnection.openCodeGoRowStatus(configured: false, error: OpenCodeGoClient.apiKeyNeededError), "API key needed")
+        XCTAssertEqual(AccountConnection.openCodeGoRowStatus(configured: false, error: "Keychain locked or access denied"), "Keychain locked")
+        XCTAssertEqual(AccountConnection.openCodeGoRowStatus(configured: false, error: OpenCodeGoClient.notConfiguredError), "Not configured")
+        XCTAssertEqual(AccountConnection.openCodeGoSettingsStatus(configured: false, error: OpenCodeGoClient.apiKeyNeededError), "API key needed")
+        XCTAssertEqual(AccountConnection.openCodeGoSettingsStatus(configured: true, error: "API key rejected (HTTP 401)"), "Error")
+        XCTAssertEqual(AccountConnection.openCodeGoSettingsStatus(configured: false, error: OpenCodeGoClient.notConfiguredError), "Not connected")
     }
 
     @MainActor
@@ -43,7 +139,7 @@ final class AuditWave3RegressionTests: XCTestCase {
             return (errSecItemNotFound, nil)
         }
         KeychainStore.writeImpl = { _, account, _ in
-            account == "go-auth-cookie" ? errSecAuthFailed : errSecSuccess
+            account == "go-api-key" ? errSecAuthFailed : errSecSuccess
         }
         KeychainStore.deleteImpl = { account, _ in
             deleteCalls.append(account)
@@ -51,23 +147,27 @@ final class AuditWave3RegressionTests: XCTestCase {
         }
 
         let client = OpenCodeGoClient(database: db)
-        XCTAssertFalse(client.provision(workspaceId: "wrk_123", cookie: "ck_abc"))
+        XCTAssertFalse(client.provision(workspaceId: "wrk_123", apiKey: "sk-abc"))
         XCTAssertFalse(deleteCalls.contains("go-workspace-id"),
                        "rollback must never delete an existing item that failed to read due to lock/auth")
 
         // Startup read while locked must not permanently freeze credentialsLoaded = true.
         var locked = true
+        let requestLock = NSLock()
+        var capturedRequest: URLRequest?
         KeychainStore.readImpl = { account, _ in
             if locked { return (errSecInteractionNotAllowed, nil) }
             if account == "go-workspace-id" { return (errSecSuccess, "wrk_unlocked") }
-            if account == "go-auth-cookie" { return (errSecSuccess, "ck_unlocked") }
+            if account == "go-api-key" { return (errSecSuccess, "sk-unlocked") }
             return (errSecItemNotFound, nil)
         }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [Wave3MockURLProtocol.self]
-        Wave3MockURLProtocol.handler = { _ in
-            let html = #"rollingUsage:$R[1]={usagePercent:5,resetInSec:120}"#
-            return (200, ["Content-Type": "text/html"], Data(html.utf8))
+        Wave3MockURLProtocol.handler = { request in
+            requestLock.lock(); capturedRequest = request; requestLock.unlock()
+            let resets = ISO8601DateFormatter().string(from: Date().addingTimeInterval(5 * 3_600))
+            let json = #"{"usage":{"rolling":{"status":"ok","percent":5,"resetsAt":"\#(resets)"},"weekly":{"status":"ok","percent":5,"resetsAt":"\#(resets)"},"monthly":{"status":"ok","percent":5,"resetsAt":"\#(resets)"}}}"#
+            return (200, ["Content-Type": "application/json"], Data(json.utf8))
         }
         let lockedClient = OpenCodeGoClient(configuration: cfg, database: db)
         lockedClient.refresh()
@@ -77,10 +177,40 @@ final class AuditWave3RegressionTests: XCTestCase {
 
         locked = false
         lockedClient.refresh(force: true)
-        for _ in 0..<20 where !lockedClient.configured {
-            try await Task.sleep(nanoseconds: 50_000_000)
+        for _ in 0..<100 {
+            if lockedClient.state.rollingPct == 5, !lockedClient.state.isLoading { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
         }
         XCTAssertTrue(lockedClient.configured)
+        XCTAssertNil(lockedClient.state.error)
+        XCTAssertEqual(lockedClient.state.rollingPct, 5)
+        let request = requestLock.withLock { capturedRequest }
+        XCTAssertEqual(request?.httpMethod, "GET")
+        XCTAssertEqual(request?.url?.absoluteString, OpenCodeGoClient.usageURL.absoluteString)
+        XCTAssertEqual(request?.value(forHTTPHeaderField: "Authorization"), "Bearer sk-unlocked")
+        XCTAssertEqual(request?.value(forHTTPHeaderField: "x-opencode-org-id"), "wrk_unlocked")
+        XCTAssertEqual(request?.value(forHTTPHeaderField: "Accept"), "application/json")
+    }
+
+    @MainActor
+    func testOpenCodeGo403MessageMentionsWorkspaceAccess() async throws {
+        KeychainStore.readImpl = { account, _ in
+            if account == "go-workspace-id" { return (errSecSuccess, "wrk_403") }
+            if account == "go-api-key" { return (errSecSuccess, "sk-403") }
+            return (errSecItemNotFound, nil)
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [Wave3MockURLProtocol.self]
+        Wave3MockURLProtocol.handler = { _ in
+            (403, ["Content-Type": "application/json"], Data(#"{"error":"forbidden"}"#.utf8))
+        }
+        let client = OpenCodeGoClient(configuration: cfg, database: db)
+        client.refresh()
+        for _ in 0..<50 where client.state.error == nil {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(client.state.error,
+                       "OpenCode Go unavailable: no Go subscription or API key lacks workspace access (HTTP 403)")
     }
 
     @MainActor

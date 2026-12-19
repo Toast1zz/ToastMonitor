@@ -116,7 +116,7 @@ struct AccountsSettingsSection: View {
     @State private var showORForm = false
     @State private var showCCForm = false
     @State private var goWS = ""
-    @State private var goCookie = ""
+    @State private var goKey = ""
     @State private var orKey = ""
     @State private var orAppend = false
     @State private var ccCookie = ""
@@ -234,7 +234,7 @@ struct AccountsSettingsSection: View {
             if open {
                 if message["go"]?.failed == true { message["go"] = nil }
             } else {
-                goWS = ""; goCookie = ""
+                goWS = ""; goKey = ""
             }
         }
         .onChange(of: showORForm) { open in
@@ -339,9 +339,7 @@ struct AccountsSettingsSection: View {
     }
 
     private var goStatus: String {
-        if goClient.state.error != nil, AccountConnection.openCodeGo { return "Error" }
-        guard goClient.configured else { return "Not connected" }
-        return "Connected"
+        AccountConnection.openCodeGoSettingsStatus(configured: goClient.configured, error: goClient.state.error)
     }
 
     private var codexStatus: String {
@@ -401,7 +399,7 @@ struct AccountsSettingsSection: View {
         credentialSheet(title: "OpenCode Go Credentials",
                         note: "Stored in your macOS Keychain and used only to query quota.",
                         key: "go", saveTitle: "Save & Query",
-                        canSave: !goWS.trimmed.isEmpty && !goCookie.trimmed.isEmpty,
+                        canSave: !goWS.trimmed.isEmpty && !goKey.trimmed.isEmpty,
                         cancel: { showGoForm = false }, save: saveGo) {
             LabeledContent("Workspace ID") {
                 TextField("Workspace ID", text: $goWS, prompt: Text("wrk_..."))
@@ -411,8 +409,8 @@ struct AccountsSettingsSection: View {
                     .font(.system(size: TMType.body, design: .monospaced))
                     .frame(width: 240)
             }
-            LabeledContent("Authentication cookie") {
-                SecureField("Authentication cookie", text: $goCookie, prompt: Text("Fe26.2**..."))
+            LabeledContent("API key") {
+                SecureField("API key", text: $goKey, prompt: Text("sk-..."))
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .multilineTextAlignment(.leading)
@@ -497,12 +495,17 @@ struct AccountsSettingsSection: View {
 
     private func saveGo() {
         let ws = goWS.trimmed
-        let cookie = goCookie.trimmed
+        let key = goKey.trimmed
         guard !busyKeys.contains("go") else { return }
+        guard OpenCodeGoClient.normalizedWorkspaceID(ws) != nil,
+              OpenCodeGoClient.normalizedAPIKey(key) != nil else {
+            message["go"] = ("Invalid workspace ID or API key", true)
+            return
+        }
         busyKeys.insert("go")
         Task { @MainActor in
             defer { busyKeys.remove("go") }
-            if await goClient.provisionAsync(workspaceId: ws, cookie: cookie) {
+            if await goClient.provisionAsync(workspaceId: ws, apiKey: key) {
                 goClient.refresh(force: true)
                 showGoForm = false
                 message["go"] = ("Credentials saved", false)

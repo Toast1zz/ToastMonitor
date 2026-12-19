@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-This app processes AI usage data and stores API credentials (OpenRouter keys, OpenCode Go cookies) in the macOS Keychain. Please report any issue that could expose those credentials or user data.
+This app processes AI usage data and stores API credentials (OpenRouter keys, OpenCode Go API keys) in the macOS Keychain. Please report any issue that could expose those credentials or user data.
 
 **Do not open a public issue for security problems.** Use GitHub's private security advisory flow:
 
