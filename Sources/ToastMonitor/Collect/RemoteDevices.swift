@@ -6,12 +6,10 @@ import Combine
 /// user confirmed for that device; otherwise it shows in totals only.
 enum SharedAccount: String, Codable, CaseIterable, Sendable {
     case google
-    case openCodeGo = "opencodego"
 
     var displayName: String {
         switch self {
         case .google: return "Google"
-        case .openCodeGo: return "OpenCode Go"
         }
     }
 
@@ -19,7 +17,6 @@ enum SharedAccount: String, Codable, CaseIterable, Sendable {
     init?(quotaSource: String) {
         switch quotaSource {
         case "antigravity": self = .google
-        case "opencodego": self = .openCodeGo
         default: return nil
         }
     }
@@ -41,7 +38,7 @@ enum RemoteTool: String, Codable, CaseIterable, Sendable {
     var accounts: [SharedAccount] {
         switch self {
         case .antigravity: return [.google]
-        case .hermes: return [.openCodeGo]
+        case .hermes: return []
         }
     }
 
@@ -179,10 +176,8 @@ enum DeviceStore {
                 if !device.tools.contains(.antigravity) { device.tools.append(.antigravity) }
                 if let googleSince { device.sameAccount[SharedAccount.google.rawValue] = googleSince }
             }
-            // Hermes on a server always counted as this Mac's own usage.
             upsert(hermesHost) { device in
                 if !device.tools.contains(.hermes) { device.tools.append(.hermes) }
-                device.sameAccount[SharedAccount.openCodeGo.rawValue] = 0
             }
         }
         guard ok else { return }

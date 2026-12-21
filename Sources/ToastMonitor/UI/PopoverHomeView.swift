@@ -284,7 +284,6 @@ struct PopoverHomeView: View {
         .onChange(of: claudeQuota.state.lastSync) { _ in reloadQuotaCycles() }
         .onChange(of: codexQuota.state.lastSync) { _ in reloadQuotaCycles() }
         .onChange(of: antigravity.state.lastSync) { _ in reloadQuotaCycles() }
-        .onChange(of: goClient.state.lastSync) { _ in reloadQuotaCycles() }
         .onReceive(NotificationCenter.default.publisher(for: TMNotifications.usagePeriodSettingsChanged)) { _ in
             deepseek.select(period.slot, configuration: periodSettings.configuration)
         }
@@ -906,17 +905,6 @@ struct PopoverHomeView: View {
         return "resets in \(Format.remaining(at - Int64(now.timeIntervalSince1970)))"
     }
 
-    /// Go's windows with absolute reset times (the API reports them relative
-    /// to the fetch), shared by the rows and the token estimate queries.
-    private func goWindowReadings(_ state: OpenCodeGoClient.State)
-        -> [(OpenCodeGoClient.QuotaWindow, (pct: Double?, reset: Int64?))] {
-        [
-            (.rolling, (state.rollingPct, state.rollingReset.map { state.lastSync + $0 })),
-            (.weekly, (state.weeklyPct, state.weeklyReset.map { state.lastSync + $0 })),
-            (.monthly, (state.monthlyPct, state.monthlyReset.map { state.lastSync + $0 })),
-        ]
-    }
-
     private var goStatusRow: some View {
         let state = goClient.state
         let remaining = state.monthlyPct.map { 100 - $0 }
@@ -948,10 +936,11 @@ struct PopoverHomeView: View {
         // as a quiet subtitle only once real data has loaded, same pattern
         // as Claude's 5h line — a plan with unlimited/no weekly cap simply
         // never sets weeklyPct, so this stays hidden rather than showing 0%.
-        let windows = goWindowReadings(state).compactMap { quota, reading in
-            window(quota.rawValue, reading.pct, reset: reading.reset, duration: quota.seconds,
-                   id: "go:\(quota.rawValue)")
-        }
+        let windows = [
+            window("5h", state.rollingPct, reset: state.rollingReset.map { state.lastSync + $0 }, duration: 5 * 3600),
+            window("Weekly", state.weeklyPct, reset: state.weeklyReset.map { state.lastSync + $0 }, duration: 7 * 86400),
+            window("Monthly", state.monthlyPct, reset: state.monthlyReset.map { state.lastSync + $0 }, duration: 30 * 86400),
+        ].compactMap { $0 }
         return statusRow(name: "OpenCode Go", status: status, tint: ToolKind.opencode.color,
                          statusColor: .primary,
                          critical: remaining.map { $0 < 20 } ?? false,
@@ -1404,14 +1393,12 @@ struct PopoverHomeView: View {
         let resetAt: Int64
         let windowSeconds: Int64
         let modelFilter: [String]?
-        var scope: QuotaUsageScope? = nil
     }
 
     private func reloadQuotaCycles() {
         cycleGeneration &+= 1
         let generation = cycleGeneration
         let codexSync = codexQuota.state.lastSync
-        let goSync = goClient.state.lastSync
         guard Database.shared.isReadableOpen else { return }
         let nowSeconds = Int64(now.timeIntervalSince1970)
         var specs: [CycleQuerySpec] = []
@@ -1461,16 +1448,6 @@ struct PopoverHomeView: View {
             }
         }
 
-        if goClient.configured, goSync > 0 {
-            for (window, reading) in goWindowReadings(goClient.state) {
-                guard let pct = reading.pct, let reset = reading.reset else { continue }
-                specs.append(.init(id: "go:\(window.rawValue)", source: "opencodego", tool: "",
-                                   windowKey: window.rawValue, usedPercent: pct,
-                                   resetAt: reset, windowSeconds: window.seconds, modelFilter: nil,
-                                   scope: .provider(OpenCodeGoClient.providerNames)))
-            }
-        }
-
         guard !specs.isEmpty else {
             if !quotaCycles.isEmpty { quotaCycles = [:] }
             return
@@ -1488,9 +1465,7 @@ struct PopoverHomeView: View {
                     resetAt: spec.resetAt,
                     windowSeconds: spec.windowSeconds,
                     modelFilter: spec.modelFilter,
-                    scope: spec.scope,
-                    now: spec.source == "codex" && codexSync > 0 ? codexSync
-                        : spec.source == "opencodego" ? goSync : nowSeconds
+                    now: spec.source == "codex" && codexSync > 0 ? codexSync : nowSeconds
                 )
             }
             if let weekly = next["codex:Weekly"] {
