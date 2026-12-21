@@ -55,6 +55,29 @@ final class QuotaCycleEstimatorTests: XCTestCase {
         XCTAssertEqual(summary.modelCapacities[1].totalTokens, 320_000_000)
     }
 
+    /// Antigravity reports usage a few minutes late, so the rise lands in a
+    /// later sample interval than the tokens behind it and calibration reads
+    /// a pool far smaller than what the week already cost. The pool can never
+    /// be smaller than local spend over the used share.
+    func testPoolIsNeverSmallerThanWhatThisCycleAlreadySpent() {
+        let resetAt: Int64 = 1_800_604_800
+        let windowSec: Int64 = 604_800
+        let samples: [QuotaCycleEstimator.Sample] = [10, 20, 30].enumerated().map { i, pct in
+            .init(source: "antigravity", windowKey: "Gemini Weekly", ts: resetAt - 500_000 + Int64(i) * 100_000,
+                  usedPct: Double(pct), resetAt: resetAt, windowSeconds: windowSec)
+        }
+        let locals: [QuotaCycleEstimator.IntervalLocal] = [.init(tokens: 1_000_000, apiCost: 0.5),
+                                                           .init(tokens: 1_000_000, apiCost: 0.5)]
+        let summary = QuotaCycleEstimator.estimate(
+            source: "antigravity", windowKey: "Gemini Weekly", usedPercent: 60, resetAt: resetAt,
+            windowSeconds: windowSec,
+            rawModels: [.init(rawModel: "gemini-4-neon", tokens: 100_000_000, apiCost: 30)],
+            samples: samples, intervalLocals: locals)
+        XCTAssertTrue(summary.isCalibrated)
+        XCTAssertEqual(summary.estimatedPoolCost ?? 0, 50, accuracy: 0.001, "$30 spent at 60% used")
+        XCTAssertEqual(summary.estimatedRemainingTokens ?? 0, 66_666_667, accuracy: 2)
+    }
+
     func testColdStartBelowThresholdRefusesToFabricateTotal() {
         let resetAt: Int64 = 1_800_018_000
         let summary = QuotaCycleEstimator.estimate(
@@ -155,7 +178,7 @@ final class QuotaCycleEstimatorTests: XCTestCase {
         // Pool cost fallback = $6 / 0.30 = $20; remaining = $14
         // Sorted most expensive -> cheapest: Hydrogen ($0.50/M) -> Carbon ($0.25/M) -> Neon ($0.20/M)
         XCTAssertEqual(summary.modelCapacities.map(\.displayName),
-                       ["Gemini 4 Hydrogen", "Gemini 4 Carbon", "Gemini 4 Neon"])
+                       ["Gemini Hydrogen", "Gemini Carbon", "Gemini Neon"])
         // Carbon: 4M/$ * $14 = 56M left; total = 30M already used + 56M
         XCTAssertEqual(summary.modelCapacities[1].totalTokens, 86_000_000)
         XCTAssertEqual(summary.modelCapacities[1].remainingTokens, 56_000_000)
@@ -212,8 +235,8 @@ final class QuotaCycleEstimatorTests: XCTestCase {
             samples: [], intervalLocals: []
         )
         let byName = Dictionary(uniqueKeysWithValues: summary.modelCapacities.map { ($0.displayName, $0) })
-        let n = try! XCTUnwrap(byName["Gemini 4 Neon"]?.remainingTokens)
-        let h = try! XCTUnwrap(byName["Gemini 4 Hydrogen"]?.remainingTokens)
+        let n = try! XCTUnwrap(byName["Gemini Neon"]?.remainingTokens)
+        let h = try! XCTUnwrap(byName["Gemini Hydrogen"]?.remainingTokens)
         XCTAssertEqual(Double(h) / Double(n), 2, accuracy: 0.001)
     }
 }

@@ -104,8 +104,15 @@ final class ModelNameTests: XCTestCase {
         ] {
             XCTAssertEqual(ModelName.display(spelling), "Claude Opus 5.5", "spelling: \(spelling)")
         }
-        XCTAssertEqual(ModelName.display("gemini-4-hydrogen"), "Gemini 4 Hydrogen")
-        XCTAssertEqual(ModelName.display("gemini-4-hydrogen-tiered-high"), "Gemini 4 Hydrogen")
+        XCTAssertEqual(ModelName.display("gemini-4-hydrogen"), "Gemini Hydrogen")
+        XCTAssertEqual(ModelName.display("gemini-4-hydrogen-tiered-high"), "Gemini Hydrogen")
+        // Since Helium (Dec 2026) Google names element models without the
+        // generation; older tier names keep their version.
+        XCTAssertEqual(ModelName.display("gemini-4-helium"), "Gemini Helium")
+        XCTAssertEqual(ModelName.display("gemini-4-neon"), "Gemini Neon")
+        XCTAssertEqual(ModelName.display("gemini-4-argon-trial"), "Gemini Argon Trial")
+        XCTAssertEqual(ModelName.display("gemini-2.5-pro"), "Gemini 2.5 Pro")
+        XCTAssertEqual(ModelName.display("gemini-3-flash"), "Gemini 3 Flash")
         XCTAssertEqual(ModelName.display("gpt-6-luna"), "GPT-6 Luna")
         XCTAssertEqual(ModelName.display("gpt-6-luna-900k"), "GPT-6 Luna")
         // "max" is a model tier name and must stay distinct.

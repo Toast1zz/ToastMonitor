@@ -48,7 +48,7 @@ struct SourcesSettingsPane: View {
                 feedDisabled = false
             }
 
-        AntigravityRemoteSection()
+        DevicesSection()
 
         CollectorStatusSection(remoteSources: effectiveSources)
     }
@@ -488,74 +488,105 @@ struct DataSettingsPane: View {
     }
 }
 
-/// Antigravity on another computer (a Steam Deck, a Linux box, another
-/// Mac), pulled over SSH with this Mac's own keys.
-private struct AntigravityRemoteSection: View {
-    @ObservedObject private var sync = AntigravityRemoteSync.shared
-    @State private var host = ""
+/// Other computers whose AI tools count like this Mac's, pulled over SSH
+/// with this Mac's own keys.
+private struct DevicesSection: View {
+    @ObservedObject private var sync = DeviceSync.shared
+    @State private var newHost = ""
     @State private var problem: String?
-    @State private var saved = false
 
     var body: some View {
         Section {
+            ForEach(sync.devices) { device in
+                DeviceRow(device: device, status: sync.statuses[device.id])
+            }
             HStack {
-                TextField("SSH host", text: $host, prompt: Text("deck@steamdeck.local"))
+                TextField("SSH host", text: $newHost, prompt: Text("user@host"))
                     .autocorrectionDisabled()
-                    .onSubmit(save)
-                Button("Save", action: save)
+                    .onSubmit(add)
+                Button("Add", action: add)
+                    .disabled(newHost.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        } header: {
+            Text("Devices")
+        } footer: {
+            if let problem {
+                Text(problem).foregroundStyle(TMDesign.danger)
+            }
+        }
+        .onAppear { sync.reload() }
+        .onReceive(NotificationCenter.default.publisher(for: TMNotifications.databaseReplaced)) { _ in
+            sync.reload()
+        }
+        .onChange(of: newHost) { _ in problem = nil }
+    }
+
+    private func add() {
+        problem = sync.add(host: newHost)
+        if problem == nil { newHost = "" }
+    }
+}
+
+private struct DeviceRow: View {
+    let device: RemoteDevice
+    let status: DeviceSync.Status?
+    @State private var confirmingRemove = false
+
+    private var accounts: [SharedAccount] {
+        SharedAccount.allCases.filter { account in device.tools.contains { $0.accounts.contains(account) } }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(device.host)
+                    statusLine
+                        .font(.caption)
+                }
+                Spacer()
                 Button {
-                    sync.sync()
+                    DeviceSync.shared.sync(device.id)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .disabled(sync.host == nil || sync.status.syncing)
+                .buttonStyle(.borderless)
+                .disabled(status?.syncing == true)
                 .accessibilityLabel("Pull now")
+                Button {
+                    confirmingRemove = true
+                } label: {
+                    Image(systemName: "minus.circle")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Remove device")
             }
-            Toggle("Same Google account as this Mac", isOn: Binding(
-                get: { sync.sameAccount },
-                set: { problem = sync.setSameAccount($0) ? nil : "Could not save account preference" }
-            ))
-            .disabled(sync.host == nil)
-        } header: {
-            Text("Antigravity on Another Computer")
-        } footer: {
-            status
+            ForEach(accounts, id: \.self) { account in
+                Toggle("Same \(account.displayName) account as this Mac", isOn: Binding(
+                    get: { device.sharesAccount(account) != nil },
+                    set: { DeviceSync.shared.setSameAccount(device.id, account, $0) }
+                ))
+            }
         }
-        .onAppear { host = Database.shared.setting(AntigravityRemoteSync.hostKey) ?? "" }
-        .onReceive(NotificationCenter.default.publisher(for: TMNotifications.databaseReplaced)) { _ in
-            host = Database.shared.setting(AntigravityRemoteSync.hostKey) ?? ""
-            saved = false
-            problem = nil
+        .confirmationDialog("Remove \(device.host)?", isPresented: $confirmingRemove) {
+            Button("Remove", role: .destructive) { DeviceSync.shared.remove(device.id) }
+        } message: {
+            Text("ToastMonitor stops pulling from this device. Usage already imported stays.")
         }
-        .onChange(of: host) { _ in
-            problem = nil
-            saved = false
-        }
-    }
-
-    private func save() {
-        let raw = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let reason = AntigravityRemoteSync.hostProblem(raw) {
-            problem = reason
-            return
-        }
-        saved = AntigravityRemoteSync.shared.setHost(raw)
-        problem = saved ? nil : "Save failed"
     }
 
     @ViewBuilder
-    private var status: some View {
-        let st = sync.status
-        if let problem {
-            Text(problem).foregroundStyle(TMDesign.danger)
-        } else if st.syncing {
-            Text("Pulling…")
-        } else if let err = st.error {
-            Text(err).foregroundStyle(TMDesign.danger)
-        } else if st.lastSync > 0 {
-            Text("Synced \(Format.dateTime(st.lastSync))")
-        } else if saved {
-            Text(host.isEmpty ? "Off" : "Saved").foregroundStyle(TMDesign.accent)
+    private var statusLine: some View {
+        let tools = device.tools.map(\.kind.displayName).joined(separator: " · ")
+        if status?.syncing == true {
+            Text("Pulling…").foregroundStyle(.secondary)
+        } else if let error = status?.error {
+            Text(error).foregroundStyle(TMDesign.danger)
+        } else if let last = status?.lastSync, last > 0 {
+            Text(tools.isEmpty ? "Synced \(Format.dateTime(last))" : "\(tools) · Synced \(Format.dateTime(last))")
+                .foregroundStyle(.secondary)
+        } else if !tools.isEmpty {
+            Text(tools).foregroundStyle(.secondary)
         }
     }
 }

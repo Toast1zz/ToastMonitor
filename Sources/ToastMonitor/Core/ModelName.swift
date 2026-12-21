@@ -23,6 +23,13 @@ enum ModelName {
         "minimax": ("MiniMax", false),
         "deepseek": ("DeepSeek", false),
     ]
+    /// Chemical elements, the codenames Gemini models go by since Gemini 4.
+    private static let geminiElements: Set<String> = [
+        "hydrogen", "helium", "lithium", "beryllium", "boron", "carbon", "nitrogen", "oxygen",
+        "fluorine", "neon", "sodium", "magnesium", "aluminum", "aluminium", "silicon", "phosphorus",
+        "sulfur", "chlorine", "argon", "potassium", "calcium", "titanium", "iron", "cobalt",
+        "nickel", "copper", "zinc", "krypton", "xenon", "silver", "gold", "platinum",
+    ]
     private static let claudeFamilies: Set<String> = ["opus", "sonnet", "haiku", "fable", "mythos"]
     /// Reasoning effort, tier, and context-window modifiers appended by some
     /// tools ("claude-opus-5-5-medium", "gemini-4-hydrogen-tiered-high",
@@ -124,6 +131,12 @@ enum ModelName {
         // "GPT-5.6 Sol": a hyphenated brand sits against its version.
         if let brand = brands[tokens[0]], brand.hyphenated, words.count > 1, words[1].first?.isNumber == true {
             words.replaceSubrange(0...1, with: [words[0] + "-" + words[1]])
+        }
+        // Google names element models without the generation ("Gemini
+        // Helium", not "Gemini 4 Helium"), though the API id keeps it.
+        if words.count > 2, words[0] == "Gemini", words[1].first?.isNumber == true,
+           geminiElements.contains(words[2].lowercased()) {
+            words.remove(at: 1)
         }
         let formatted = words.joined(separator: " ")
         return aliases[formatted] ?? formatted

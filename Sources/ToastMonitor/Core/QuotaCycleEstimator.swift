@@ -144,10 +144,16 @@ enum QuotaCycleEstimator {
 
         // 2. Pool cost capacity: prefer historical calibration; fall back to
         //    current cycle when its cost and percentage are usable.
+        //    The service percentage covers this cycle's local spend plus any
+        //    usage elsewhere, so the pool is at least local cost / used share.
+        //    A calibration below that floor is wrong: services that report
+        //    usage late (Antigravity) put the rise in a later interval than
+        //    the tokens that caused it, which biases calibration low.
+        let spendFloor: Double? = !missingPrices && clampedUsed >= minFallbackUsedPercent && localCost > 0
+            ? localCost / (clampedUsed / 100.0) : nil
         let estimatedPoolCost: Double? = {
-            if let calibrated { return calibrated.poolCost }
-            guard !missingPrices, clampedUsed >= minFallbackUsedPercent, localCost > 0 else { return nil }
-            return localCost / (clampedUsed / 100.0)
+            if let calibrated { return max(calibrated.poolCost, spendFloor ?? 0) }
+            return spendFloor
         }()
 
         // 3. Tokens per dollar. One basis for everything: each model's own
@@ -397,9 +403,41 @@ enum QuotaCycleEstimator {
         guard let filter, !filter.isEmpty else { return true }
         let lower = rawModel.lowercased()
         let displayLower = ModelName.display(rawModel).lowercased()
+        let modelWords = words(lower).union(words(displayLower))
         return filter.contains { needle in
             let n = needle.lowercased()
-            return lower.contains(n) || displayLower.contains(n)
+            if lower.contains(n) || displayLower.contains(n) { return true }
+            // Antigravity names pools without the version ("Gemini Helium")
+            // while calls record it ("gemini-4-helium"): match by words.
+            let needleWords = words(n)
+            return !needleWords.isEmpty && needleWords.isSubset(of: modelWords)
+        }
+    }
+
+    private static func words(_ text: String) -> Set<Substring> {
+        Set(text.split { !$0.isLetter && !$0.isNumber })
+    }
+}
+
+/// Which calls count toward a quota: one tool's (Claude, Codex,
+/// Antigravity), or one provider's across every tool (OpenCode Go is used
+/// from Hermes, OpenCode and DeepSeek Harness alike).
+enum QuotaUsageScope: Equatable, Sendable {
+    case tool(String)
+    case provider([String])
+
+    /// A `turns` filter with exactly one placeholder, bound to `bindValue`.
+    var predicate: String {
+        switch self {
+        case .tool: return "tool = ?"
+        case .provider: return "instr(?, '|' || lower(trim(COALESCE(provider, ''))) || '|') > 0"
+        }
+    }
+
+    var bindValue: String {
+        switch self {
+        case .tool(let tool): return tool
+        case .provider(let names): return "|" + names.map { $0.lowercased() }.joined(separator: "|") + "|"
         }
     }
 }

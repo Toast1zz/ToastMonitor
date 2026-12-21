@@ -352,7 +352,7 @@ final class PerfCollectorTests: XCTestCase {
             by: .init(column: .speed, ascending: false),
             speedMode: .streaming
         )
-        XCTAssertEqual(byStreaming.first?.model, "Gemini 4 Hydrogen")
+        XCTAssertEqual(byStreaming.first?.model, "Gemini Hydrogen")
 
         let byEndToEnd = PerformanceView.sorted(
             built.rows,

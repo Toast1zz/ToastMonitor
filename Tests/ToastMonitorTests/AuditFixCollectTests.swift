@@ -15,7 +15,7 @@ final class AuditFixCollectTests: XCTestCase {
         try body(db, dir)
     }
 
-    // MARK: - 1. AntigravityRemoteSync.hostProblem option injection
+    // MARK: - 1. RemoteMirror.hostProblem option injection
 
     func testHostProblemBlocksInjectionAfterAtAndLeadingPunctuation() {
         let rejected = [
@@ -33,7 +33,7 @@ final class AuditFixCollectTests: XCTestCase {
             "u@-Jproxy.example.com",
         ]
         for bad in rejected {
-            XCTAssertNotNil(AntigravityRemoteSync.hostProblem(bad), "Expected rejection for: \(bad)")
+            XCTAssertNotNil(RemoteMirror.hostProblem(bad), "Expected rejection for: \(bad)")
         }
 
         let accepted = [
@@ -45,14 +45,14 @@ final class AuditFixCollectTests: XCTestCase {
             "a.b@host-01",
         ]
         for good in accepted {
-            XCTAssertNil(AntigravityRemoteSync.hostProblem(good), "Expected acceptance for: \(good)")
+            XCTAssertNil(RemoteMirror.hostProblem(good), "Expected acceptance for: \(good)")
         }
     }
 
-    // MARK: - 2. AntigravityRemoteSync bounded stderr & timeout watchdog
+    // MARK: - 2. RemoteMirror bounded stderr & timeout watchdog
 
     func testRunBoundedProcessCapsStderrAndEnforcesTimeout() {
-        let noisy = AntigravityRemoteSync.runBoundedProcess(
+        let noisy = RemoteMirror.runBoundedProcess(
             executable: "/bin/sh",
             arguments: ["-c", "head -c 131072 /dev/zero | tr '\\0' 'x' >&2; exit 2"],
             timeout: 5,
@@ -64,7 +64,7 @@ final class AuditFixCollectTests: XCTestCase {
         XCTAssertLessThanOrEqual(noisy?.stderr.utf8.count ?? Int.max, 4_096)
 
         let t0 = Date()
-        let hung = AntigravityRemoteSync.runBoundedProcess(
+        let hung = RemoteMirror.runBoundedProcess(
             executable: "/bin/sleep",
             arguments: ["10"],
             timeout: 0.25,

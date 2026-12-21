@@ -68,11 +68,11 @@ final class InvariantAuditTests: XCTestCase {
             let rows = ["a", "b"].map { host in
                 TurnRecord(tool: .antigravity, sessionID: host, project: nil, model: "m", ts: 3000,
                            inputTokens: 100, outputTokens: 0, cacheRead: 0, cacheWrite: 0, cost: 1,
-                           sourceInstance: "ssh:" + AntigravityRemoteSync.digest(host), eventID: "antigravity:" + host)
+                           sourceInstance: "ssh:" + RemoteMirror.digest(host), eventID: "antigravity:" + host)
             }
             XCTAssertTrue(db.insertTurns(rows))
-            XCTAssertTrue(db.setSetting(AntigravityRemoteSync.hostKey, "a"))
-            let usage = db.quotaCycleModelTotals(tool: "antigravity", start: 0, end: 4000, otherComputerSince: 2000)
+            let usage = db.quotaCycleModelTotals(tool: "antigravity", start: 0, end: 4000,
+                                                 remoteSince: ["ssh:" + RemoteMirror.digest("a"): 2000])
             XCTAssertEqual(usage.reduce(0) { $0 + $1.tokens }, 100)
         }
     }
@@ -153,7 +153,8 @@ extension InvariantAuditTests {
             let mirror = dir.appendingPathComponent("mirror").path
             let lock = NSLock()
             func publish() -> String? {
-                AntigravityRemoteSync.updateMirror(root: mirror, publication: lock) { staging in
+                RemoteMirror.updateMirror(root: mirror, publication: lock,
+                                          databases: RemoteTool.antigravity.databases(in:)) { staging in
                     db.backup(to: AntigravityParser.summariesPath(in: staging)) ? nil : "backup failed"
                 }
             }
@@ -162,7 +163,8 @@ extension InvariantAuditTests {
             let target = AntigravityParser.summariesPath(in: mirror)
             let original = try Data(contentsOf: URL(fileURLWithPath: target))
             for failed in [true, false] {
-                let result = AntigravityRemoteSync.updateMirror(root: mirror, publication: lock) { staging in
+                let result = RemoteMirror.updateMirror(root: mirror, publication: lock,
+                                                       databases: RemoteTool.antigravity.databases(in:)) { staging in
                     try? Data("broken".utf8).write(to: URL(fileURLWithPath: AntigravityParser.summariesPath(in: staging)))
                     return failed ? "transfer failed" : nil
                 }
@@ -177,13 +179,11 @@ extension InvariantAuditTests {
 
     func testChangingHostRevokesQuotaAttributionAndKeepsIndependentCursors() throws {
         try isolated { db, _ in
-            XCTAssertTrue(AntigravityRemoteSync.saveHost("one", database: db))
-            XCTAssertTrue(db.setSetting(AntigravityRemoteSync.sameAccountKey, "120"))
-            XCTAssertEqual(AntigravityRemoteSync.confirmedSince(database: db), .max)
-            XCTAssertTrue(db.setSetting("antigravity_confirmed_device", AntigravityRemoteSync.digest("one")))
-            XCTAssertEqual(AntigravityRemoteSync.confirmedSince(database: db), 120)
-            XCTAssertTrue(AntigravityRemoteSync.saveHost("two", database: db))
-            XCTAssertEqual(AntigravityRemoteSync.confirmedSince(database: db), .max)
+            // A confirmation belongs to one device; another host is another device.
+            XCTAssertTrue(DeviceStore.update(db) { $0 = [RemoteDevice(host: "one", sameAccount: ["google": 120])] })
+            XCTAssertEqual(DeviceStore.sharedSince(.google, database: db), ["ssh:" + RemoteMirror.digest("one"): 120])
+            XCTAssertTrue(DeviceStore.update(db) { $0 = [RemoteDevice(host: "two")] })
+            XCTAssertEqual(DeviceStore.sharedSince(.google, database: db), [:])
             XCTAssertNotEqual(AntigravityParser.watermarkKey("abc", instance: "ssh:a"),
                               AntigravityParser.watermarkKey("abc", instance: "ssh:b"))
         }

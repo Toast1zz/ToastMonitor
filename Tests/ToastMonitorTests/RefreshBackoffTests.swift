@@ -25,3 +25,25 @@ final class RefreshBackoffTests: XCTestCase {
         XCTAssertFalse(RefreshBackoff().isWaiting)
     }
 }
+
+final class NetworkRecoveryTests: XCTestCase {
+    func testFirstReportIsNotARecovery() {
+        var recovery = NetworkRecovery()
+        XCTAssertFalse(recovery.update(satisfied: true))
+    }
+
+    func testRegainingTheNetworkIsARecovery() {
+        var recovery = NetworkRecovery()
+        XCTAssertFalse(recovery.update(satisfied: true))
+        XCTAssertFalse(recovery.update(satisfied: false))
+        XCTAssertFalse(recovery.update(satisfied: false))
+        XCTAssertTrue(recovery.update(satisfied: true))
+        XCTAssertFalse(recovery.update(satisfied: true))
+    }
+
+    func testStartingOfflineThenConnectingIsARecovery() {
+        var recovery = NetworkRecovery()
+        XCTAssertFalse(recovery.update(satisfied: false))
+        XCTAssertTrue(recovery.update(satisfied: true))
+    }
+}

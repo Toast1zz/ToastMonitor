@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import Network
 
 enum MonotonicClock {
     /// Continuous monotonic uptime (advances across system sleep on Darwin).
@@ -35,9 +36,46 @@ struct RefreshBackoff {
     mutating func allowNow() { nextAllowed = 0 }
 }
 
+/// Detects the moment the network comes back after being unavailable.
+/// The first report only records the starting state.
+struct NetworkRecovery {
+    private var satisfied: Bool?
+
+    mutating func update(satisfied now: Bool) -> Bool {
+        defer { satisfied = now }
+        return now && satisfied == false
+    }
+}
+
+/// One shared path monitor for every quota client. Posts `didRecover` on the
+/// main queue when the network becomes usable again, so clients waiting out
+/// a failure backoff (offline errors during a Wi-Fi switch) retry at once
+/// instead of sitting on stale numbers for up to 15 minutes.
+final class NetworkRecoveryMonitor: @unchecked Sendable {
+    static let didRecover = Notification.Name("tmNetworkDidRecover")
+    static let shared = NetworkRecoveryMonitor()
+
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "ToastMonitor.NetworkRecoveryMonitor")
+    private var recovery = NetworkRecovery()
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            // Runs on `queue`, so `recovery` is never touched concurrently.
+            guard self.recovery.update(satisfied: path.status == .satisfied) else { return }
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.didRecover, object: nil)
+            }
+        }
+        monitor.start(queue: queue)
+    }
+}
+
 /// Refresh timer for a quota client: the foreground cadence while the
 /// popover or dashboard is visible, the background cadence otherwise, and an
-/// immediate refresh when either becomes visible or the Mac wakes. Main thread only.
+/// immediate refresh when either becomes visible, the Mac wakes or the
+/// network comes back. Main thread only.
 @MainActor
 final class ForegroundPoller {
     private var popoverVisible = false
@@ -78,6 +116,21 @@ final class ForegroundPoller {
             }
         }
         workspaceObservers.append(wakeToken)
+        // Network recovery lifts the failure backoff exactly like a wake.
+        _ = NetworkRecoveryMonitor.shared
+        let recoveryToken = NotificationCenter.default.addObserver(
+            forName: NetworkRecoveryMonitor.didRecover, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.tick != nil else { return }
+                if let onWake = self.onWake {
+                    onWake()
+                } else {
+                    self.tick?()
+                }
+            }
+        }
+        observers.append(recoveryToken)
     }
 
     deinit {
