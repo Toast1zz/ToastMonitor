@@ -95,7 +95,6 @@ final class RemoteDevicesTests: XCTestCase {
         let tokens = db.quotaCycleModelTotals(tool: "antigravity", start: 0, end: 10_000, remoteSince: remote)
             .reduce(0) { $0 + $1.tokens }
         XCTAssertEqual(tokens, 200, "this Mac plus the deck after its confirmation")
-        XCTAssertEqual(DeviceStore.sharedSince(.openCodeGo, database: db), [:])
         XCTAssertEqual(DeviceStore.sharedSince(nil, database: db), [:])
     }
 
@@ -117,7 +116,7 @@ final class RemoteDevicesTests: XCTestCase {
         XCTAssertEqual(devices[0].tools, [.antigravity])
         XCTAssertEqual(devices[0].sharesAccount(.google), 1_700_000_000, "pre-v2.11.1 choice is kept")
         XCTAssertEqual(devices[1].tools, [.hermes])
-        XCTAssertEqual(devices[1].sharesAccount(.openCodeGo), 0)
+        XCTAssertEqual(devices[1].sameAccount, [:])
         for key in ["antigravity_remote_host", "antigravity_remote_same_account_since", "hermes_remote_host"] {
             XCTAssertNil(db.setting(key), key)
         }

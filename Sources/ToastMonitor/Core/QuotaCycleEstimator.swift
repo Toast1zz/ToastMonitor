@@ -418,26 +418,3 @@ enum QuotaCycleEstimator {
         Set(text.split { !$0.isLetter && !$0.isNumber })
     }
 }
-
-/// Which calls count toward a quota: one tool's (Claude, Codex,
-/// Antigravity), or one provider's across every tool (OpenCode Go is used
-/// from Hermes, OpenCode and DeepSeek Harness alike).
-enum QuotaUsageScope: Equatable, Sendable {
-    case tool(String)
-    case provider([String])
-
-    /// A `turns` filter with exactly one placeholder, bound to `bindValue`.
-    var predicate: String {
-        switch self {
-        case .tool: return "tool = ?"
-        case .provider: return "instr(?, '|' || lower(trim(COALESCE(provider, ''))) || '|') > 0"
-        }
-    }
-
-    var bindValue: String {
-        switch self {
-        case .tool(let tool): return tool
-        case .provider(let names): return "|" + names.map { $0.lowercased() }.joined(separator: "|") + "|"
-        }
-    }
-}

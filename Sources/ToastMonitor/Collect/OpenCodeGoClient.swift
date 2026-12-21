@@ -13,24 +13,6 @@ final class OpenCodeGoClient: ObservableObject {
     nonisolated static let maxResponseLength = 1_000_000
     nonisolated static let usageURL = URL(string: "https://opencode.ai/zen/go/v1/usage")!
 
-    /// Provider names Go calls are recorded under, across the tools that use it.
-    nonisolated static let providerNames = ["opencode-go", "opencodego"]
-
-    /// Go's three windows, keyed as the popover and quota samples name them.
-    enum QuotaWindow: String, CaseIterable, Sendable {
-        case rolling = "5h"
-        case weekly = "Weekly"
-        case monthly = "Monthly"
-
-        var seconds: Int64 {
-            switch self {
-            case .rolling: return 5 * 3600
-            case .weekly: return 7 * 86400
-            case .monthly: return 30 * 86400
-            }
-        }
-    }
-
     nonisolated static let workspaceAccount = "go-workspace-id"
     nonisolated static let apiKeyAccount = "go-api-key"
     /// Earlier builds scraped the dashboard page with a session cookie.
