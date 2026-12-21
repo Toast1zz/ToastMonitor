@@ -94,14 +94,10 @@ final class StagedParserStateStore: ParserStateStore {
     private let replay: Bool
     private let originalScope: UInt64
 
-    init(database: Database, sourcePaths: [String], replay: Bool = false) {
+    init(database: Database, replay: Bool = false) {
         self.replay = replay
         originalScope = database.cacheScopeID
         self.database = database
-        // `sourcePaths` is the candidate list. Snapshotting every file made
-        // one unrelated mtime change reject the whole source, including files
-        // this scan did not parse.
-        _ = sourcePaths
     }
 
     func noteScanProblem(_ message: String) {

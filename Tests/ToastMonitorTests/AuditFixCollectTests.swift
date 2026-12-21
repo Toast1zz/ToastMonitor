@@ -304,8 +304,7 @@ final class AuditFixCollectTests: XCTestCase {
             try Data(line.utf8).write(to: URL(fileURLWithPath: good))
 
             let result = CollectorEngine.prepareAndCommit(
-                database: db,
-                sourcePaths: [good, gone]
+                database: db
             ) { state in
                 ClaudeCodeParser.scan(knownPaths: [good, gone], database: state)
             }

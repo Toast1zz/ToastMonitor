@@ -229,7 +229,7 @@ final class AuditFixRegressionTests: XCTestCase {
             try? FileManager.default.removeItem(atPath: path + "-shm")
         }
 
-        let result = CollectorEngine.prepareAndCommit(database: db, sourcePaths: []) { state in
+        let result = CollectorEngine.prepareAndCommit(database: db) { state in
             _ = state.setSessionTotals("opencode|s1", tool: "opencode",
                                        input: 100, output: 50, reasoning: 0,
                                        cacheRead: 0, cacheWrite: 0, cost: 0.1, updated: 10)

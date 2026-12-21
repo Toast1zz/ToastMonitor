@@ -5,7 +5,9 @@ enum SubscriptionMath {
 
     struct CycleInfo {
         let start: Date
-        let end: Date        // next renewal
+        let end: Date
+        /// False when the subscription ends with this cycle.
+        let renews: Bool
         let dayOfCycle: Int  // 1-based
         let totalDays: Int
         let progress: Double // 0...1
@@ -37,7 +39,7 @@ enum SubscriptionMath {
         // Only the supported cycles have defined math; anything else (old
         // rows, bad config) must not silently fall into the monthly window.
         guard cycle == "yearly" || cycle == "monthly" || cycle == "weekly" else { return nil }
-        let cal = Calendar.current
+        let cal = Calendar.app
         let startDate = Date(timeIntervalSince1970: TimeInterval(start))
         guard now >= startDate else { return nil }
         let endDate = end > 0 ? Date(timeIntervalSince1970: TimeInterval(end)) : nil
@@ -54,6 +56,7 @@ enum SubscriptionMath {
             windowEnd = next
         }
         guard windowEnd > now else { return nil }
+        let renews = endDate.map { $0 > windowEnd } ?? true
         // An end date inside the window truncates it (no amortization past
         // the end of the subscription).
         if let endDate, endDate < windowEnd {
@@ -65,8 +68,25 @@ enum SubscriptionMath {
                                              to: cal.startOfDay(for: now)).day ?? 0, 0)
         let dayOfCycle = min(elapsed + 1, totalDays)
         let progress = min(max(Double(elapsed) / Double(totalDays), 0), 1)
-        return CycleInfo(start: windowStart, end: windowEnd,
+        return CycleInfo(start: windowStart, end: windowEnd, renews: renews,
                          dayOfCycle: dayOfCycle, totalDays: totalDays, progress: progress)
+    }
+
+    static func monthlyPrice(_ sub: Database.Subscription) -> Double {
+        switch sub.cycle {
+        case "yearly": return sub.price / 12
+        case "weekly": return sub.price * 52 / 12
+        default: return sub.price
+        }
+    }
+
+    /// "$20/mo"
+    static func cycleSuffix(_ cycle: String) -> String {
+        switch cycle {
+        case "yearly": return "yr"
+        case "weekly": return "wk"
+        default: return "mo"
+        }
     }
 
     static func dateStr(_ d: Date) -> String {
@@ -88,7 +108,7 @@ enum SubscriptionMath {
         }
         let (value, overflow) = index.multipliedReportingOverflow(by: stepCount)
         guard !overflow else { return nil }
-        return Calendar.current.date(byAdding: step, value: value, to: start)
+        return Calendar.app.date(byAdding: step, value: value, to: start)
     }
 
     private static func cycles(of sub: Database.Subscription, overlapping window: Range<Date>) -> [(start: Date, end: Date)] {
@@ -119,8 +139,6 @@ enum SubscriptionMath {
     /// tokens beside it: "Weekly" on a Monday morning is a few hours, not 7 days.
     static func amortized(slot: UsagePeriodSlot, configuration: UsagePeriodConfiguration,
                           subscriptions: [Database.Subscription], now: Date = Date()) -> Double {
-        // All: a 10-year window covers every subscription, ended ones included.
-        if slot == .all { return amortized(days: 3650, subscriptions: subscriptions, now: now) }
         let start = configuration.range(for: slot, now: now).start
         return amortized(since: Date(timeIntervalSince1970: TimeInterval(start)),
                          subscriptions: subscriptions, now: now)

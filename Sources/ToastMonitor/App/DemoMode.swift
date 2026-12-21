@@ -24,7 +24,7 @@ enum DemoMode {
         let db = Database.shared
         let day: Int64 = 86_400
         let nowSeconds = Int64(now.timeIntervalSince1970)
-        let calendar = Calendar.current
+        let calendar = Calendar.app
         let today = Int64(calendar.startOfDay(for: now).timeIntervalSince1970)
         var rng = SplitMix(seed: 20)
 

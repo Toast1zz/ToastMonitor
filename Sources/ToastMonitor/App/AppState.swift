@@ -367,6 +367,7 @@ final class AppState: ObservableObject {
         GrokQuotaClient.shared.refresh(force: true)
         AntigravityQuotaClient.shared.refresh(force: true)
         HermesRemoteClient.shared.poll()
+        DeviceSync.shared.syncAll()
     }
 
     /// Re-reads everything after the store was replaced.

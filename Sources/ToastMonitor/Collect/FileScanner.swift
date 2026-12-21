@@ -53,8 +53,8 @@ enum FileScanner {
     /// Lists JSONL files while reusing a traversal until any visited
     /// directory changes. The cache is keyed by root and depth and validates
     /// every directory mtime, so a new nested file can never remain hidden.
-    static func listFiles(_ root: String, maxDepth: Int = 3) -> [String] {
-        let cacheKey = "\(root)\u{1F} \(maxDepth)"
+    static func listFiles(_ root: String, maxDepth: Int = 3, extensions: [String] = ["jsonl"]) -> [String] {
+        let cacheKey = "\(root)\u{1F} \(maxDepth)\u{1F}\(extensions.joined(separator: ","))"
         listCache.lock.lock()
         if let cached = listCache.values[cacheKey],
            cached.directoryMTimes[root] != nil,
@@ -80,7 +80,7 @@ enum FileScanner {
                 guard fm.fileExists(atPath: full, isDirectory: &isDir) else { continue }
                 if isDir.boolValue {
                     stack.append((full, depth + 1))
-                } else if (e as NSString).pathExtension == "jsonl" {
+                } else if extensions.contains((e as NSString).pathExtension) {
                     out.append(full)
                 }
             }
@@ -98,7 +98,7 @@ enum FileScanner {
     ///
     /// Pass fromOffset = 0 when the file's mtime changed but its size stayed
     /// >= the cursor — an in-place rewrite is otherwise invisible.
-
+    ///
     /// Only the current line is retained, so large initial scans do not
     /// duplicate the entire suffix. Each synchronous callback has its own
     /// autorelease pool: Foundation's JSON objects and callback temporaries

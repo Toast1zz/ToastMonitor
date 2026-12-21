@@ -182,7 +182,7 @@ final class UsageQueryService: @unchecked Sendable {
     }
 
     private static func localDayKey(_ date: Date) -> Int {
-        let comps = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        let comps = Calendar.app.dateComponents([.year, .month, .day], from: date)
         return (comps.year ?? 0) * 10_000 + (comps.month ?? 0) * 100 + (comps.day ?? 0)
     }
 
@@ -192,14 +192,6 @@ final class UsageQueryService: @unchecked Sendable {
     func loadHeatmap(days: Int = 371, completion: @escaping @MainActor @Sendable ([Int64: Int64]) -> Void) {
         loadDailyAggs(days: days) { aggs in
             completion(Self.buildHeatmap(aggs: aggs))
-        }
-    }
-
-    func loadTurns(sessionTool: String, sessionID: String,
-                   completion: @escaping @MainActor @Sendable ([(ts: Int64, model: String?, input: Int64, output: Int64, cacheRead: Int64, cacheWrite: Int64, cost: Double)]) -> Void) {
-        queue.async {
-            let turns = self.database.turns(sessionTool: sessionTool, sessionID: sessionID)
-            DispatchQueue.main.async { completion(turns) }
         }
     }
 
@@ -238,7 +230,7 @@ final class UsageQueryService: @unchecked Sendable {
     /// Days from the first recorded turn through today, at least one.
     func loadAllTimeDays(completion: @escaping @MainActor @Sendable (Int) -> Void) {
         queue.async {
-            let calendar = Calendar.current
+            let calendar = Calendar.app
             let today = calendar.startOfDay(for: self.currentDate())
             let days = self.database.firstTurnTs().map { ts -> Int in
                 let first = calendar.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(ts)))

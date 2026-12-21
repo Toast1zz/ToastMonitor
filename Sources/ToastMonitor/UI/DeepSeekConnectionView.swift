@@ -95,10 +95,7 @@ struct DeepSeekConnectionView: View {
                         }
                     }
                     .disabled(importing || client.connecting)
-                    LabeledContent("Account", value: "DeepSeek Platform")
-                    LabeledContent("Sign-in", value: "Google or email")
                     LabeledContent("Import scope", value: "Active DeepSeek tab only")
-                    LabeledContent("Storage", value: "macOS Keychain")
                     HStack {
                         Button { openBrowser() } label: {
                             Label("Open DeepSeek in Browser", systemImage: "safari")
@@ -133,20 +130,15 @@ struct DeepSeekConnectionView: View {
                             .frame(width: 240)
                     }
                     LabeledContent("Access", value: mode == .apiKey ? "Balance only" : "Account balance and billed usage")
-                    LabeledContent("Storage", value: "macOS Keychain")
                 }
                 .formStyle(.grouped)
                 Spacer()
-            }
-            if mode != .apiKey {
-                Text("Experimental platform connection. Session expiry requires sign-in again.")
-                    .font(TMType.regular(TMType.caption)).foregroundStyle(.secondary)
             }
             if let error = client.connectionError ?? webError {
                 Text(error).font(TMType.regular(TMType.caption)).foregroundStyle(TMDesign.danger)
             }
             if browserConnected, client.state.kind != nil, !client.connecting, client.connectionError == nil {
-                Text("Connected. Allow JavaScript from Apple Events can be turned off. An API key does not need it.")
+                Text("Connected. You can turn off Allow JavaScript from Apple Events.")
                     .font(TMType.regular(TMType.caption)).foregroundStyle(.secondary)
             }
             HStack {

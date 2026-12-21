@@ -129,11 +129,11 @@ final class CodexParserJSONTests: XCTestCase {
         XCTAssertEqual(contextModel, "gpt-5.6-sol")
         XCTAssertEqual(tokenCountEvents, 2)
 
-        // The resolved model must price via its own entry (4/20).
+        // The resolved model must price via its own entry (5/30).
         let est = Pricing.estimate(model: contextModel, input: 3500, output: 421,
                                    cacheRead: 1200, cacheWrite: 80)
         XCTAssertNotNil(est, "gpt-5.6-sol must resolve to its own rate")
-        XCTAssertEqual(est!, 3500.0 / 1e6 * 4 + 421.0 / 1e6 * 20 + 1200.0 / 1e6 * 0.40 + 80.0 / 1e6 * 5,
+        XCTAssertEqual(est!, 3500.0 / 1e6 * 5 + 421.0 / 1e6 * 30 + 1200.0 / 1e6 * 0.50 + 80.0 / 1e6 * 6.25,
                        accuracy: 0.0001)
     }
 }
@@ -210,6 +210,60 @@ final class CodexTotalDeltaTests: XCTestCase {
         XCTAssertEqual(turns[0].inputTokens, 100)
         XCTAssertEqual(turns[0].outputTokens, 10)
         XCTAssertEqual(turns[0].model, "gpt-5")
+    }
+
+    /// A forked session starts from its parent's running total, and a
+    /// continued one can start with no request of its own.
+    func testInheritedTotalIsABaselineNotUsage() throws {
+        let path = try write("""
+        {"timestamp":"2026-08-04T09:22:34Z","type":"turn_context","payload":{"model":"gpt-5"}}
+        {"timestamp":"2026-08-04T09:22:35Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":0,"output_tokens":0},"total_token_usage":{"input_tokens":9000000,"output_tokens":9000}}}}
+        {"timestamp":"2026-08-04T09:22:40Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":50,"output_tokens":15},"total_token_usage":{"input_tokens":9000050,"output_tokens":9015}}}}
+        """)
+        let turns = CodexParser.scan(files: [path], database: db).turns
+        XCTAssertEqual(turns.map(\.inputTokens), [50])
+        XCTAssertEqual(turns.map(\.outputTokens), [15])
+    }
+
+    func testCompressedArchiveCountsOnceAndMatchesTheOriginal() throws {
+        guard let zstd = Zstd.executablePath() else { throw XCTSkip("zstd CLI not installed") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("codex-archive-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let day = root.appendingPathComponent("sessions/2026/08/04")
+        let archived = root.appendingPathComponent("archived")
+        for dir in [day, archived] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        func rollout(_ sid: String, in dir: URL) throws -> String {
+            let file = dir.appendingPathComponent("rollout-2026-08-04T09-22-33-\(sid).jsonl")
+            try (#"{"timestamp":"2026-08-04T09:22:35Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":40,"output_tokens":4},"total_token_usage":{"input_tokens":40,"output_tokens":4}}}}"# + "\n")
+                .write(to: file, atomically: true, encoding: .utf8)
+            return file.path
+        }
+        func compress(_ path: String) throws {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: zstd)
+            p.arguments = ["-q", "--rm", path]
+            try p.run(); p.waitUntilExit()
+        }
+        func unread() -> [String] {
+            CodexParser.unreadArchives(sessions: root.appendingPathComponent("sessions").path,
+                                       archived: archived.path, database: db)
+        }
+        // Read while plain, then compressed in place: nothing left to read.
+        let live = try rollout("live", in: day)
+        let original = CodexParser.scan(files: [live], database: db).turns
+        XCTAssertEqual(original.count, 1)
+        try compress(live)
+        XCTAssertEqual(unread(), [])
+        // Archived before this app ever ran.
+        try compress(try rollout("old", in: archived))
+        let files = unread()
+        XCTAssertEqual(files.map { ($0 as NSString).lastPathComponent }, ["rollout-2026-08-04T09-22-33-old.jsonl.zst"])
+        let turns = CodexParser.scan(files: files, database: db).turns
+        XCTAssertEqual(turns.map(\.sessionID), ["old"])
+        XCTAssertEqual(turns.map(\.inputTokens), [40])
+        XCTAssertEqual(CodexParser.scan(files: files, database: db).turns.count, 0, "read once")
+        // The same rollout read from its compressed copy keeps its event ids.
+        XCTAssertEqual(CodexParser.scan(files: [live + ".zst"], database: db).turns.map(\.eventID), original.map(\.eventID))
     }
 
     func testGrowingTotalCountsTheDelta() throws {

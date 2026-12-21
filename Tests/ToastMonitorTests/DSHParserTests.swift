@@ -70,7 +70,7 @@ final class DSHParserTests: XCTestCase {
         XCTAssertEqual(first.ts, 1786628706, "usage chunk ms timestamp → seconds")
         XCTAssertEqual(first.eventID, "dsh-log:session-test-0001:1:1")
         XCTAssertEqual(first.costQuality, "estimated")
-        XCTAssertEqual(first.cost, 0.0024, accuracy: 0.0001)
+        XCTAssertEqual(first.cost, 8045 / 1e6 * 0.15 + 399 / 1e6 * 0.60, accuracy: 0.000001)
 
         // Step 2: cache read bucket.
         XCTAssertEqual(turns[1].inputTokens, 895)
@@ -586,7 +586,7 @@ final class DSHParserTests: XCTestCase {
             (($0 as NSString).deletingLastPathComponent as NSString).lastPathComponent
                 + "/" + ($0 as NSString).lastPathComponent
         }
-        XCTAssertEqual(names, ["session-new/session.v4.jsonl.zstd", "session-old/session.jsonl.zstd"])
+        XCTAssertEqual(names, ["session-new/session.v4.jsonl.zstd", "session-old/session.v4.jsonl.zstd"])
     }
 
     func testLogModeReadsVersionedMessageUsage() throws {

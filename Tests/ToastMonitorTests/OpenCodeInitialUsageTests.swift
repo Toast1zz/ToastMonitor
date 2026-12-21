@@ -36,7 +36,7 @@ final class OpenCodeInitialUsageTests: XCTestCase {
     @discardableResult
     private func scan() -> [TurnRecord] {
         var turns: [TurnRecord] = []
-        let result = CollectorEngine.prepareAndCommit(database: database, sourcePaths: [directory + "/opencode.db"]) {
+        let result = CollectorEngine.prepareAndCommit(database: database) {
             let result = OpenCodeParser.scan(database: $0)
             turns = result.turns
             return result

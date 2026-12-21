@@ -47,9 +47,9 @@ enum TMRefreshPolicy {
 /// a strong window/material hierarchy, so the UI uses quiet surfaces, hairline
 /// dividers, aligned numbers and a single warm accent instead.
 enum TMDesign {
-    // Palette rule: at most three families — one product accent, one danger
-    // red for anomalies, and neutral grays. Tool/model distinction uses
-    // lightness layers of the accent (accentShade), never extra hues.
+    // Palette rule: one product accent, the system's warning and danger
+    // colors for anomalies, and neutral grays. Tools and models use their
+    // maker's brand color.
     static let accent = Color(nsColor: NSColor(name: nil) { appearance in
         // Dark variant is lightened (same hue, brighter copper-orange) so the
         // accent does not read too dark on dark glass.
@@ -58,20 +58,7 @@ enum TMDesign {
         }
         return NSColor(calibratedRed: 0.78, green: 0.32, blue: 0.16, alpha: 1)
     })
-    static let accentSoft = Color(nsColor: NSColor(name: nil) { appearance in
-        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-            return NSColor(calibratedRed: 0.92, green: 0.51, blue: 0.30, alpha: 0.16)
-        }
-        return NSColor(calibratedRed: 0.78, green: 0.32, blue: 0.16, alpha: 0.12)
-    })
-    static let accentWash = Color(nsColor: NSColor(name: nil) { appearance in
-        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-            return NSColor(calibratedRed: 0.92, green: 0.51, blue: 0.30, alpha: 0.08)
-        }
-        return NSColor(calibratedRed: 0.78, green: 0.32, blue: 0.16, alpha: 0.06)
-    })
     static let canvas = Color(nsColor: .windowBackgroundColor)
-    static let secondaryCanvas = Color(nsColor: .underPageBackgroundColor)
     /// Card surface: one tonal step off the window background, opaque so a
     /// pinned list header can sit on it. The system controlBackgroundColor
     /// is no use here — in dark mode it barely separates from the window,
@@ -216,26 +203,6 @@ enum TMDesign {
             return NSColor(calibratedRed: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
         })
     }
-
-    /// Accent lightness layers for distinguishing sources/models without
-    /// adding hues: 0 = pure accent, 1 = strongly lightened.
-    static func accentShade(_ fraction: Double) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let base = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                ? NSColor(calibratedRed: 0.92, green: 0.51, blue: 0.30, alpha: 1)
-                : NSColor(calibratedRed: 0.78, green: 0.32, blue: 0.16, alpha: 1)
-            let f = min(max(fraction, 0), 1)
-            return base.blended(withFraction: f * 0.55, of: .white) ?? base
-        })
-    }
-
-    /// Normal states are neutral; only anomalies get color (danger), and
-    /// stale attention gets the accent.
-    static func statusColor(isError: Bool, isStale: Bool) -> Color {
-        if isError { return danger }
-        if isStale { return accent }
-        return quiet
-    }
 }
 
 /// Month-axis ticks shared by the Overview heatmap and the Analysis charts.
@@ -283,7 +250,7 @@ enum TMHealthStatus {
 
     var text: String {
         switch self {
-        case .failed(let count): return "\(count) source\(count == 1 ? "" : "s") error"
+        case .failed(let count): return "\(count) source\(count == 1 ? "" : "s") failed"
         case .stale(let count): return "\(count) source\(count == 1 ? "" : "s") stale"
         case .synced: return "Synced"
         case .waiting: return "Idle"
@@ -293,7 +260,7 @@ enum TMHealthStatus {
     var color: Color {
         switch self {
         case .failed: return TMDesign.danger
-        case .stale: return TMDesign.accent
+        case .stale: return TMDesign.warning
         case .synced, .waiting: return TMDesign.quiet
         }
     }

@@ -338,13 +338,14 @@ final class QuotaAlertManager: ObservableObject {
                                                                      end: subscription.endDate,
                                                                      cycle: subscription.cycle,
                                                                      now: now) else { continue }
-                        let fireDate = cycle.end.addingTimeInterval(-86400)
-                        guard fireDate > now else { continue }
+                        guard cycle.renews,
+                              let fireDate = Calendar.app.date(byAdding: .day, value: -1, to: cycle.end),
+                              fireDate > now else { continue }
                         let content = UNMutableNotificationContent()
                         content.title = "Subscription renews tomorrow"
                         content.body = "\(subscription.name) renews for \(Self.formattedRenewalPrice(subscription.price, currency: subscription.currency))"
                         content.sound = .default
-                        let components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute],
+                        let components = Calendar.app.dateComponents([.year, .month, .day, .hour, .minute],
                                                                           from: fireDate)
                         let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
                         self.center.add(UNNotificationRequest(identifier: "renewal-\(subscription.id)",

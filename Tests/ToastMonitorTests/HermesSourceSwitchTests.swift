@@ -34,7 +34,7 @@ final class HermesSourceSwitchTests: XCTestCase {
             INSERT OR REPLACE INTO session_model_usage VALUES
               ('switch', 'model', 'provider', 'https://example.com', \(input), 10, \(reasoning), 0, \(write), \(now - 60), \(now));
             """, nil, nil, nil), SQLITE_OK)
-        let result = CollectorEngine.prepareAndCommit(database: database, sourcePaths: [directory + "/state.db"]) {
+        let result = CollectorEngine.prepareAndCommit(database: database) {
             HermesParser.scan(database: $0)
         }
         XCTAssertTrue(result.committed)
@@ -95,7 +95,7 @@ final class HermesSourceSwitchTests: XCTestCase {
 
     func testConcurrentRemoteBaselineChangeInvalidatesPreparedLocalScan() {
         let key = HermesUsageBaseline.key(session: "switch", model: "model", provider: nil, baseURL: nil)
-        let staged = StagedParserStateStore(database: database, sourcePaths: [])
+        let staged = StagedParserStateStore(database: database)
         XCTAssertNil(staged.setting(key))
         XCTAssertTrue(staged.setSetting(key, "100,0,0,0,0,0"))
         XCTAssertTrue(database.setSetting(key, "150,0,0,0,0,0"))

@@ -470,7 +470,7 @@ enum DataMaintenance {
     /// three months before those. Operation snapshots: the newest three of
     /// each label, so restores cannot push out the pre-rebuild copy they may
     /// still need. A year of use stays around a dozen small files.
-    static func retained(_ backups: [BackupInfo], calendar: Calendar = .current) -> Set<URL> {
+    static func retained(_ backups: [BackupInfo], calendar: Calendar = .app) -> Set<URL> {
         let newestFirst = backups.sorted { $0.date > $1.date }
         let routine = newestFirst.filter(\.isRoutine)
         var keep = Set(routine.prefix(4).map(\.url))

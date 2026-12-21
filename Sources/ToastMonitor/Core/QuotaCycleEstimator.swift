@@ -86,10 +86,6 @@ enum QuotaCycleEstimator {
                                 estimatedTotalTokens: nil, estimatedRemainingTokens: nil, nonLocalPct: nil,
                                 modelCapacities: [], isCalibrated: false)
         }
-
-        var isRoughProjection: Bool {
-            !isCalibrated && estimatedTotalTokens != nil && usedPercent < minFallbackUsedPercent
-        }
     }
 
     /// Minimum local tokens for a sample interval to participate in calibration

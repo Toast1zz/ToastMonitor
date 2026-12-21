@@ -48,9 +48,9 @@ final class AuditFixUITests: XCTestCase {
         }
     }
 
-    // MARK: - PopoverHomeView quota estimate markers & rough note
+    // MARK: - PopoverHomeView quota token text
 
-    func testQuotaWindowEstimateMarkersAndRoughProjectionNote() {
+    func testQuotaWindowTokenTextIsPlain() {
         let usage = [QuotaCycleEstimator.RawModelUsage(rawModel: "gpt-6.3-astra", tokens: 1_680_000, apiCost: 0)]
         let roughCycle = QuotaCycleEstimator.estimate(
             source: "codex", windowKey: "Weekly", usedPercent: 2, resetAt: 1_800_000_000,
@@ -58,20 +58,15 @@ final class AuditFixUITests: XCTestCase {
         let roughWindow = QuotaWindow(id: "codex:Weekly", label: "Weekly", usedPercent: 2,
                                       resetIn: "7.0d", elapsed: 0.01, cycle: roughCycle)
 
-        XCTAssertEqual(roughWindow.tokenText(showsRemaining: false), "1.68M / ≈84.0M")
-        XCTAssertEqual(roughWindow.tokenText(showsRemaining: true), "≈82.3M left")
-        let note = roughWindow.roughProjectionNote
-        XCTAssertNotNil(note)
-        XCTAssertTrue(note?.contains("Rough estimate") == true)
-        XCTAssertTrue(note?.contains("2%") == true)
+        XCTAssertEqual(roughWindow.tokenText(showsRemaining: false), "1.68M / 84.0M")
+        XCTAssertEqual(roughWindow.tokenText(showsRemaining: true), "82.3M left")
 
         let normalCycle = QuotaCycleEstimator.estimate(
             source: "codex", windowKey: "5h", usedPercent: 10, resetAt: 1_800_000_000,
             windowSeconds: 18_000, rawModels: usage, recentModels: usage, samples: [], intervalLocals: [])
         let normalWindow = QuotaWindow(id: "codex:5h", label: "5h", usedPercent: 10,
                                        resetIn: "4.4h", elapsed: 0.1, cycle: normalCycle)
-        XCTAssertEqual(normalWindow.tokenText(showsRemaining: false), "1.68M / ≈16.8M")
-        XCTAssertNil(normalWindow.roughProjectionNote)
+        XCTAssertEqual(normalWindow.tokenText(showsRemaining: false), "1.68M / 16.8M")
 
         let exhaustedCycle = QuotaCycleEstimator.estimate(
             source: "codex", windowKey: "5h", usedPercent: 100, resetAt: 1_800_000_000,

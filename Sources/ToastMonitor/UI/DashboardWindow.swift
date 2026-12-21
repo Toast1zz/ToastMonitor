@@ -226,7 +226,7 @@ final class WindowManager {
             window.setContentSize(NSSize(width: max(restored.width, Self.minimumContentSize.width),
                                          height: max(restored.height, Self.minimumContentSize.height)))
         }
-        // Build and lay out all four pages before the window appears. This
+        // Build and lay out every page before the window appears. This
         // moves each SwiftUI page's one-time construction cost out of toolbar
         // clicks, so the native tab island never shares a frame with Charts,
         // forms or the annual activity grid being initialized.
@@ -502,7 +502,7 @@ private final class DashboardToolbarController: NSObject, NSToolbarDelegate {
         AppState.shared.refreshAllSources()
     }
 
-    /// Menu items and Cmd+1…4 change the page without going through the
+    /// Cmd+1…5 change the page without going through the
     /// toolbar action, so the highlight has to follow. It must move on the
     /// control that is actually in the toolbar: touching `tabsGroup` on
     /// Ventura would only instantiate the unused 14+ item.
@@ -520,9 +520,6 @@ private final class DashboardToolbarController: NSObject, NSToolbarDelegate {
     }
 }
 
-/// Normal dashboard windows keep one mounted hosting controller per page.
-/// Switching changes visibility only; it never reconstructs or reattaches a
-/// large SwiftUI tree inside the toolbar's click event.
 /// The dashboard canvas is a Core Animation layer, so assigning a dynamic
 /// NSColor before the view belongs to a window can freeze the wrong
 /// appearance.  That is what produced the mixed state of a light toolbar over
@@ -547,10 +544,6 @@ private final class DashboardRootView: NSView {
     }
 }
 
-/// Internal (not private): the --render-dashboard screenshot hook in
-/// ToastMonitorApp.swift builds one off-screen so it renders through the
-/// exact same page-hosting machinery the real window uses, rather than a
-/// separate SwiftUI reimplementation that could visually drift from it.
 private struct DashboardActiveTabKey: EnvironmentKey {
     static let defaultValue: DashboardView.Tab? = nil
 }
@@ -577,6 +570,14 @@ private struct DashboardTabHost<Content: View>: View {
     }
 }
 
+/// Keeps one mounted hosting controller per page. Switching changes
+/// visibility only; it never reconstructs or reattaches a large SwiftUI tree
+/// inside the toolbar's click event.
+///
+/// Internal (not private): the --render-dashboard screenshot hook in
+/// ToastMonitorApp.swift builds one off-screen so it renders through the
+/// exact same page-hosting machinery the real window uses, rather than a
+/// separate SwiftUI reimplementation that could visually drift from it.
 @MainActor
 final class DashboardPageController: NSViewController {
     private(set) var analysisReadyForCapture = false

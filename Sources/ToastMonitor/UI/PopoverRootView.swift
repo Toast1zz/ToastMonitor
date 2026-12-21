@@ -80,18 +80,15 @@ struct PopoverRootView: View {
         let brokenSources = health.sources.filter { $0.error != nil }
         let staleSources = health.sources.filter { $0.error == nil && $0.isStale }
         if !brokenSources.isEmpty || !staleSources.isEmpty {
-            let count = brokenSources.count + staleSources.count
-            let word = brokenSources.isEmpty ? "stale" : "error"
-            let prefix = "\(count) source\(count == 1 ? "" : "s") \(word)"
+            let summary = TMHealthStatus(brokenCount: brokenSources.count,
+                                         staleCount: staleSources.count, lastScan: 0)
             let detailSources = !brokenSources.isEmpty ? brokenSources : staleSources
             let detail = detailSources.map { $0.displayName }.joined(separator: ", ")
-            let text = detail.isEmpty ? prefix : "\(prefix) · \(detail)"
-            let color = brokenSources.isEmpty ? TMDesign.accent : TMDesign.danger
-            let symbol = brokenSources.isEmpty ? "clock.badge.exclamationmark" : "exclamationmark.triangle.fill"
+            let text = "\(summary.text) · \(detail)"
             Button {
                 openSettings(.sources)
             } label: {
-                TMStatusLabel(text: text, color: color, symbol: symbol)
+                TMStatusLabel(text: text, color: summary.color, symbol: summary.symbol)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }

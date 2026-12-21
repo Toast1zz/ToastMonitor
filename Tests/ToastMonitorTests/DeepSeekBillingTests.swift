@@ -390,6 +390,19 @@ final class DeepSeekBillingClientTests: XCTestCase {
         XCTAssertEqual(client.spendText, "CNY 1.00")
     }
 
+    func testExplicitRefreshRetriesAnExpiredSession() async throws {
+        let server = DeepSeekMockServer(), client = makeClient(server)
+        try await connect(client)
+        await server.fail(.expired)
+        client.refresh(force: true)
+        try await waitUntil { !client.state.loadingBalance }
+        XCTAssertTrue(client.state.expired)
+        await server.fail(nil)
+        client.refresh(force: true, bypassBackoff: true)
+        try await waitUntil { !client.state.expired && !client.state.loadingBalance }
+        XCTAssertEqual(client.balanceText, "CNY 100.00")
+    }
+
     func testFailedCredentialSaveKeepsExistingAccount() async throws {
         let server = DeepSeekMockServer()
         var allowSave = true

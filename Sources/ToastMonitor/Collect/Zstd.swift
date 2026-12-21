@@ -178,6 +178,25 @@ enum Zstd {
         return drainBox.data
     }
 
+    /// Decompresses a whole file to `output`, without holding it in memory.
+    static func decompress(file: String, to output: String, timeout: TimeInterval = 60) -> Bool {
+        guard let executable = executablePath() else { return false }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["-d", "-q", "-f", "-o", output, "--", file]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+        guard (try? process.run()) != nil else { return false }
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            Darwin.kill(process.processIdentifier, SIGKILL)
+            done.wait()
+        }
+        return process.terminationStatus == 0
+    }
+
     // MARK: - Frame boundaries
 
     /// Byte offset of the first zstandard frame magic at or after `fromOffset`.

@@ -192,7 +192,7 @@ struct AccountsSettingsSection: View {
                             enabled: antigravity.enabled, change: { antigravity.setEnabled($0) })
                 if !antigravity.state.configured {
                     LabeledContent("Login") {
-                        Text("Open Antigravity or Gemini and sign in")
+                        Text("Open Antigravity or run `agy`, and sign in")
                     }
                 }
             }

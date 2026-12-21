@@ -394,11 +394,9 @@ final class OpenCodeGoClient: ObservableObject {
         let generation = refreshGeneration
         if !localLogin { usesLocalLogin = false }
         configured = true
+        // Keep the previous values and error while refreshing; the response
+        // replaces both, so no row flashes.
         state.isLoading = true
-        state.error = nil
-        // Keep the previous values while refreshing; new data replaces the
-        // snapshot whole, so the popover row never flashes Loading. A failed
-        // response still sets `error`, which the UI shows first.
 
         var req = URLRequest(url: url)
         req.httpMethod = "GET"

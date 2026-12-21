@@ -427,7 +427,7 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
             var lastSeen: Int64
         }
 
-        let staged = StagedParserStateStore(database: database, sourcePaths: [])
+        let staged = StagedParserStateStore(database: database)
         var turns: [TurnRecord] = []
         var sessions: [String: SessionInfo] = [:]
         var hermesRoutes: [String: HermesRoute] = [:]
@@ -738,7 +738,8 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
             guard insertResult.ok else { return false }
             insertedTurnCount = insertResult.changed
             importedByTool = insertResult.changedByTool
-            guard database.upsertSessions(Array(sessions.values)), staged.apply() else { return false }
+            guard database.upsertSessions(Array(sessions.values)),
+                  staged.apply() else { return false }
             return true
         }
         guard Configuration(database) == configuration else { return }

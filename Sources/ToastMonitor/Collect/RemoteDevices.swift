@@ -45,19 +45,23 @@ enum RemoteTool: String, Codable, CaseIterable, Sendable {
     /// The tool's folder under the remote home directory.
     var remoteFolder: String {
         switch self {
-        case .antigravity: return ".gemini/antigravity/"
+        case .antigravity: return ".gemini/"
         case .hermes: return ".hermes/"
         }
     }
 
-    /// Only the databases the parser reads. --delete also drops a -wal file
+    /// Only the databases the parser reads; `.gemini` also holds sign-in
+    /// tokens, which must never be named here. --delete also drops a -wal file
     /// the other side has checkpointed away, which would otherwise replay
     /// stale pages over the new file.
     var includes: [String] {
         switch self {
         case .antigravity:
-            return ["/conversations/", "/conversations/*.db", "/conversations/*.db-wal",
-                    "/conversation_summaries.db", "/conversation_summaries.db-wal"]
+            return AntigravityParser.folders.flatMap { folder in
+                ["/\(folder)/", "/\(folder)/conversations/",
+                 "/\(folder)/conversations/*.db", "/\(folder)/conversations/*.db-wal",
+                 "/\(folder)/conversation_summaries.db", "/\(folder)/conversation_summaries.db-wal"]
+            }
         case .hermes:
             return ["/state.db", "/state.db-wal", "/profiles/", "/profiles/*/",
                     "/profiles/*/state.db", "/profiles/*/state.db-wal"]
@@ -67,13 +71,26 @@ enum RemoteTool: String, Codable, CaseIterable, Sendable {
     func databases(in root: String) -> [String] {
         switch self {
         case .antigravity:
-            var paths = AntigravityParser.conversationPaths(in: root)
-            let summaries = AntigravityParser.summariesPath(in: root)
-            if FileManager.default.fileExists(atPath: summaries) { paths.append(summaries) }
-            return paths
+            return AntigravityParser.conversationPaths(in: root) + AntigravityParser.summaryPaths(in: root)
         case .hermes:
             return HermesParser.dbPaths(in: root)
         }
+    }
+
+    /// Mirrors made before the `agy` command was supported held the app's
+    /// folder at their top level. Moving it in place saves pulling it again.
+    func upgradeMirrorLayout(in root: String) {
+        guard self == .antigravity else { return }
+        let fm = FileManager.default
+        let app = (root as NSString).appendingPathComponent(AntigravityParser.folders[0])
+        guard !fm.fileExists(atPath: app),
+              fm.fileExists(atPath: (root as NSString).appendingPathComponent("conversations")),
+              (try? fm.createDirectory(atPath: app, withIntermediateDirectories: true)) != nil else { return }
+        for name in ["conversations", "conversation_summaries.db", "conversation_summaries.db-wal"] {
+            try? fm.moveItem(atPath: (root as NSString).appendingPathComponent(name),
+                             toPath: (app as NSString).appendingPathComponent(name))
+        }
+        try? fm.removeItem(atPath: (root as NSString).appendingPathComponent("conversation_summaries.db-shm"))
     }
 
     func rsyncArguments(host: String, root: String) -> [String] {
@@ -278,6 +295,11 @@ final class DeviceSync: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// An explicit refresh: every device now, whatever the interval says.
+    func syncAll() {
+        for device in DeviceStore.load() { sync(device.id) }
+    }
+
     func sync(_ id: String) {
         guard let device = DeviceStore.load().first(where: { $0.id == id }) else { return }
         lock.lock()
@@ -325,11 +347,12 @@ final class DeviceSync: ObservableObject, @unchecked Sendable {
         case failed(String)
     }
 
-    /// One tool's pull. A device without the tool's folder is not an error.
+    /// One tool's pull. A device without the tool's data is not an error.
     static func pull(_ tool: RemoteTool, host: String, root: String, publication: NSLock) -> PullResult {
         var absent = false
         let error = RemoteMirror.updateMirror(root: root, publication: publication,
                                               databases: tool.databases(in:)) { staging in
+            tool.upgradeMirrorLayout(in: staging)
             guard let result = RemoteMirror.runBoundedProcess(
                 executable: "/usr/bin/rsync", arguments: tool.rsyncArguments(host: host, root: staging)) else {
                 return "Could not start rsync"
@@ -338,7 +361,11 @@ final class DeviceSync: ObservableObject, @unchecked Sendable {
                 NSLog("[ToastMonitor] %@ pull timed out after %.0fs", tool.rawValue, RemoteMirror.pullTimeout)
                 return "Device not reachable"
             }
-            guard result.status != 0 else { return nil }
+            guard result.status != 0 else {
+                // Installed and signed in, but never used: nothing to import.
+                absent = tool.databases(in: staging).isEmpty
+                return absent ? "absent" : nil
+            }
             if isMissingFolder(status: result.status, stderr: result.stderr) {
                 absent = true
                 return "absent"
