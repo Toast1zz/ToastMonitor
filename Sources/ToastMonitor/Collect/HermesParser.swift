@@ -16,7 +16,10 @@ enum HermesParser {
 
     /// Every profile's store: the default one, then `profiles/<name>/state.db`
     /// (each named profile keeps its own sessions and usage).
-    static var dbPaths: [String] {
+    static var dbPaths: [String] { dbPaths(in: home) }
+
+    /// The stores under a Hermes home folder, local or a pulled mirror.
+    static func dbPaths(in home: String) -> [String] {
         let fm = FileManager.default
         let profiles = (home as NSString).appendingPathComponent("profiles")
         let named = ((try? fm.contentsOfDirectory(atPath: profiles)) ?? [])
@@ -24,7 +27,8 @@ enum HermesParser {
             .sorted()
             .map { ((profiles as NSString).appendingPathComponent($0) as NSString)
                 .appendingPathComponent("state.db") }
-        return ([dbPath] + named).filter { fm.fileExists(atPath: $0) }
+        let main = (home as NSString).appendingPathComponent("state.db")
+        return ([main] + named).filter { fm.fileExists(atPath: $0) }
     }
 
     struct SessionRow {
@@ -38,17 +42,26 @@ enum HermesParser {
 
     static func scan(database: any ParserStateStore = Database.shared) -> (turns: [TurnRecord], sessions: [SessionInfo]) {
         guard !ToolKind.hermes.sourceIsRemote else { return ([], []) }
+        return scan(paths: dbPaths, database: database)
+    }
+
+    /// Usage baselines are keyed by session, model and route, not by file,
+    /// so a store moved to another machine (Hermes on a VPS) resumes from
+    /// what was already counted here instead of counting it twice.
+    static func scan(paths: [String], sourceInstance: String = "local",
+                     database: any ParserStateStore) -> (turns: [TurnRecord], sessions: [SessionInfo]) {
         var turns: [TurnRecord] = []
         var sessions: [SessionInfo] = []
-        for path in dbPaths {
-            let out = scan(path: path, database: database)
+        for path in paths {
+            let out = scan(path: path, sourceInstance: sourceInstance, database: database)
             turns += out.turns
             sessions += out.sessions
         }
         return (turns, sessions)
     }
 
-    private static func scan(path: String, database: any ParserStateStore) -> (turns: [TurnRecord], sessions: [SessionInfo]) {
+    private static func scan(path: String, sourceInstance: String,
+                             database: any ParserStateStore) -> (turns: [TurnRecord], sessions: [SessionInfo]) {
         guard let db = SQLiteReadOnly.open(path) else {
             database.noteScanProblem("Hermes database could not be opened")
             return ([], [])
@@ -142,7 +155,7 @@ enum HermesParser {
         // Current Hermes keeps cumulative usage per (session, model, billing
         // route); per-message token columns only exist in old versions.
         if hasUsage {
-            turns += scanUsage(db: db, database: database)
+            turns += scanUsage(db: db, sourceInstance: sourceInstance, database: database)
             return (turns, sessions)
         }
 
@@ -221,7 +234,8 @@ enum HermesParser {
     /// Deltas from `session_model_usage`, the same cumulative rows the VPS
     /// feed exports. Baselines are shared with the remote importer, so
     /// switching the Hermes source never recounts a session.
-    private static func scanUsage(db: OpaquePointer?, database: any ParserStateStore) -> [TurnRecord] {
+    private static func scanUsage(db: OpaquePointer?, sourceInstance: String,
+                                  database: any ParserStateStore) -> [TurnRecord] {
         guard let colList = columnsChecked(of: "session_model_usage", db: db) else {
             database.noteScanProblem("Hermes session_model_usage schema read failed")
             return []
@@ -336,7 +350,7 @@ enum HermesParser {
                                         inputTokens: d.input, outputTokens: d.output,
                                         reasoningTokens: d.reasoning,
                                         cacheRead: d.cacheRead, cacheWrite: d.cacheWrite, cost: 0,
-                                        provider: provider,
+                                        provider: provider, sourceInstance: sourceInstance,
                                         eventID: "hermes-local:\(key):\(current.input):\(current.output):\(current.reasoning):\(current.cacheRead):\(current.cacheWrite)",
                                         costQuality: "unknown"))
             }

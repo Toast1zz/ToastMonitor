@@ -18,7 +18,12 @@ struct SourceHealth: Identifiable, Equatable {
     /// failing source instead of reporting only a count.
     var displayName: String {
         if tool == "remote-feed" { return "Remote Feed" }
-        if tool == "antigravity-ssh" { return "Antigravity (other computer)" }
+        // "<tool>@<device id>": a tool pulled from another device.
+        let parts = tool.split(separator: "@", maxSplits: 1).map(String.init)
+        if parts.count == 2, let kind = ToolKind(rawValue: parts[0]) {
+            let host = DeviceStore.load().first { $0.id == parts[1] }?.host ?? "another device"
+            return "\(kind.displayName) (\(host))"
+        }
         return ToolKind(rawValue: tool)?.displayName ?? tool
     }
     var isStale: Bool {

@@ -145,6 +145,33 @@ final class HermesParserTests: XCTestCase {
         XCTAssertEqual(grown[0].ts, 1_790_001_000)
     }
 
+    /// Hermes moved to a server: the store pulled from there continues from
+    /// what this Mac already counted, and the old local copy is gone.
+    func testServerMirrorContinuesFromLocalBaseline() throws {
+        writeUsage(session: "moved", input: 1_000, output: 100)
+        writeUsage(profile: "h", session: "moved-h", input: 500, output: 50)
+        XCTAssertEqual(HermesParser.scan(database: db).turns.count, 2)
+
+        let mirror = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hermes-mirror-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: mirror) }
+        try FileManager.default.moveItem(atPath: homeDir, toPath: mirror)
+        XCTAssertEqual(HermesParser.dbPaths(in: mirror).count, 2)
+        XCTAssertTrue(HermesParser.dbPaths.isEmpty)
+
+        let unchanged = HermesParser.scan(paths: HermesParser.dbPaths(in: mirror), database: db)
+        XCTAssertTrue(unchanged.turns.isEmpty, "already counted usage is not counted again")
+
+        let previous = homeDir
+        homeDir = mirror
+        writeUsage(session: "moved", input: 1_400, output: 160, lastSeen: 1_790_002_000)
+        homeDir = previous
+        let grown = HermesParser.scan(paths: HermesParser.dbPaths(in: mirror), database: db).turns
+        XCTAssertEqual(grown.count, 1)
+        XCTAssertEqual(grown[0].inputTokens, 400)
+        XCTAssertEqual(grown[0].outputTokens, 60)
+    }
+
     /// A migrated store can carry zeroed timestamps; the session id still
     /// says when the session began.
     func testCorruptTimestampsFallBackToSessionIDDate() {

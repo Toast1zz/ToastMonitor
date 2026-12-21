@@ -590,6 +590,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MenuBarFontSettings.shared.reloadFromDatabase()
         UsagePeriodSettings.shared.reloadFromDatabase()
         QuotaAlertManager.shared.reloadFromDatabase()
+        DeviceStore.migrateLegacy()
+        DeviceSync.shared.reload()
         AppState.shared.start()
         CollectorEngine.shared.start()
         OpenRouterClient.shared.start()

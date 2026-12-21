@@ -2820,6 +2820,9 @@ final class Database: @unchecked Sendable {
                 }
             }
         }
+        if source == "opencodego", let window = OpenCodeGoClient.QuotaWindow(rawValue: windowKey) {
+            return openCodeGoQuotaSamples(window: window, since: since)
+        }
         lock.lock(); defer { lock.unlock() }
         guard let db else { return [] }
         var stmt: OpaquePointer?
@@ -2847,12 +2850,34 @@ final class Database: @unchecked Sendable {
         return out
     }
 
-    /// Turns pulled from another computer count toward this Mac's quota only
-    /// from `otherComputerSince` on: before the user says that computer uses
-    /// the same account, its usage may belong to a different quota.
+    /// Turns pulled from another device count toward this Mac's quota only
+    /// from the time in `remoteSince` (source instance → since) on: before
+    /// the user says that device uses the same account, its usage may belong
+    /// to a different quota.
     func quotaCycleModelTotals(tool: String, start: Int64, end: Int64,
                                modelFilter: [String]? = nil,
-                               otherComputerSince: Int64 = .max) -> [QuotaCycleEstimator.RawModelUsage] {
+                               remoteSince: [String: Int64] = [:]) -> [QuotaCycleEstimator.RawModelUsage] {
+        quotaCycleModelTotals(scope: .tool(tool), start: start, end: end,
+                              modelFilter: modelFilter, remoteSince: remoteSince)
+    }
+
+    /// `source_instance` filter: this Mac's turns, plus each confirmed
+    /// device's from its confirmation on. Values are inlined: instances are
+    /// hex digests (anything else is dropped) and times are integers.
+    static func sourceInstanceFilter(_ remoteSince: [String: Int64]) -> String {
+        let hex = CharacterSet(charactersIn: "0123456789abcdef")
+        let devices = remoteSince.keys.sorted().compactMap { instance -> String? in
+            let digest = instance.dropFirst("ssh:".count)
+            guard instance.hasPrefix("ssh:"), !digest.isEmpty,
+                  digest.unicodeScalars.allSatisfy(hex.contains), let since = remoteSince[instance] else { return nil }
+            return " OR (source_instance = '\(instance)' AND ts >= \(since))"
+        }
+        return "(source_instance NOT LIKE 'ssh:%'" + devices.joined() + ")"
+    }
+
+    func quotaCycleModelTotals(scope: QuotaUsageScope, start: Int64, end: Int64,
+                               modelFilter: [String]? = nil,
+                               remoteSince: [String: Int64] = [:]) -> [QuotaCycleEstimator.RawModelUsage] {
         lock.lock(); defer { lock.unlock() }
         guard let db else { return [] }
         var stmt: OpaquePointer?
@@ -2861,19 +2886,15 @@ final class Database: @unchecked Sendable {
                SUM(input_tokens), SUM(output_tokens), SUM(cache_read),
                SUM(cache_write)
         FROM turns
-        WHERE tool = ? AND ts >= ? AND ts < ?
-          AND (source_instance NOT LIKE 'ssh:%' OR (ts >= ? AND source_instance = ?))
+        WHERE \(scope.predicate) AND ts >= ? AND ts < ?
+          AND \(Self.sourceInstanceFilter(remoteSince))
         GROUP BY model;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, (tool as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 1, (scope.bindValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
         sqlite3_bind_int64(stmt, 2, start)
         sqlite3_bind_int64(stmt, 3, end)
-        sqlite3_bind_int64(stmt, 4, otherComputerSince)
-        let host = setting(AntigravityRemoteSync.hostKey) ?? ""
-        let instance = host.isEmpty ? "" : "ssh:" + AntigravityRemoteSync.digest(host)
-        sqlite3_bind_text(stmt, 5, (instance as NSString).utf8String, -1, SQLITE_TRANSIENT)
         var out: [QuotaCycleEstimator.RawModelUsage] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             let rawModel = SQLiteText.column(stmt, 0) ?? ""
@@ -2894,7 +2915,14 @@ final class Database: @unchecked Sendable {
 
     func quotaIntervalLocalTotals(tool: String, samples: [QuotaCycleEstimator.Sample],
                                   modelFilter: [String]? = nil,
-                                  otherComputerSince: Int64 = .max) -> [QuotaCycleEstimator.IntervalLocal] {
+                                  remoteSince: [String: Int64] = [:]) -> [QuotaCycleEstimator.IntervalLocal] {
+        quotaIntervalLocalTotals(scope: .tool(tool), samples: samples, modelFilter: modelFilter,
+                                 remoteSince: remoteSince)
+    }
+
+    func quotaIntervalLocalTotals(scope: QuotaUsageScope, samples: [QuotaCycleEstimator.Sample],
+                                  modelFilter: [String]? = nil,
+                                  remoteSince: [String: Int64] = [:]) -> [QuotaCycleEstimator.IntervalLocal] {
         guard samples.count > 1 else { return [] }
         lock.lock(); defer { lock.unlock() }
         guard let db else { return [] }
@@ -2905,19 +2933,15 @@ final class Database: @unchecked Sendable {
         let sql = """
         SELECT ts, COALESCE(model, ''), \(ToolKind.totalTokensSQL), cost
         FROM turns
-        WHERE tool = ? AND ts >= ? AND ts <= ?
-          AND (source_instance NOT LIKE 'ssh:%' OR (ts >= ? AND source_instance = ?))
+        WHERE \(scope.predicate) AND ts >= ? AND ts <= ?
+          AND \(Self.sourceInstanceFilter(remoteSince))
         ORDER BY ts;
         """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, (tool as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 1, (scope.bindValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
         sqlite3_bind_int64(stmt, 2, samples[0].ts)
         sqlite3_bind_int64(stmt, 3, samples[intervalCount].ts)
-        sqlite3_bind_int64(stmt, 4, otherComputerSince)
-        let host = setting(AntigravityRemoteSync.hostKey) ?? ""
-        let instance = host.isEmpty ? "" : "ssh:" + AntigravityRemoteSync.digest(host)
-        sqlite3_bind_text(stmt, 5, (instance as NSString).utf8String, -1, SQLITE_TRANSIENT)
 
         var idx = 0
         while sqlite3_step(stmt) == SQLITE_ROW {
@@ -2947,22 +2971,24 @@ final class Database: @unchecked Sendable {
         resetAt: Int64,
         windowSeconds: Int64,
         modelFilter: [String]? = nil,
+        scope: QuotaUsageScope? = nil,
         now: Int64 = Int64(Date().timeIntervalSince1970)
     ) -> QuotaCycleEstimator.CycleSummary {
+        let scope = scope ?? .tool(tool)
         lock.lock(); defer { lock.unlock() }
         let windowStart = resetAt - windowSeconds
-        let other = AntigravityRemoteSync.confirmedSince(database: self)
+        let remote = DeviceStore.sharedSince(SharedAccount(quotaSource: source), database: self)
         // Match the token numerator to the quota reading, even when
         // the collector has already imported more recent calls.
         let cutoff = now == .max ? now : now + 1
-        let rawModels = quotaCycleModelTotals(tool: tool, start: windowStart, end: min(resetAt, cutoff),
-                                              modelFilter: modelFilter, otherComputerSince: other)
+        let rawModels = quotaCycleModelTotals(scope: scope, start: windowStart, end: min(resetAt, cutoff),
+                                              modelFilter: modelFilter, remoteSince: remote)
         let since = now - QuotaCycleEstimator.calibrationLookbackSeconds
-        let recentModels = quotaCycleModelTotals(tool: tool, start: since, end: cutoff,
-                                                 modelFilter: modelFilter, otherComputerSince: other)
+        let recentModels = quotaCycleModelTotals(scope: scope, start: since, end: cutoff,
+                                                 modelFilter: modelFilter, remoteSince: remote)
         let samples = quotaSamples(source: source, windowKey: windowKey, since: since).filter { $0.ts <= now }
-        let locals = quotaIntervalLocalTotals(tool: tool, samples: samples, modelFilter: modelFilter,
-                                              otherComputerSince: other)
+        let locals = quotaIntervalLocalTotals(scope: scope, samples: samples, modelFilter: modelFilter,
+                                              remoteSince: remote)
         return QuotaCycleEstimator.estimate(
             source: source,
             windowKey: windowKey,
@@ -3014,6 +3040,37 @@ final class Database: @unchecked Sendable {
         if rc != SQLITE_DONE { markTransactionWriteFailure(); return false }
         pruneSnapshotsIfDue()
         return true
+    }
+
+    /// Go's history lives in opencodego_snapshots, one row per fetch with
+    /// all three windows; resets are stored relative to the fetch time.
+    func openCodeGoQuotaSamples(window: OpenCodeGoClient.QuotaWindow,
+                                since: Int64) -> [QuotaCycleEstimator.Sample] {
+        lock.lock(); defer { lock.unlock() }
+        guard let db else { return [] }
+        let (pct, reset) = switch window {
+        case .rolling: ("rolling_pct", "rolling_reset")
+        case .weekly: ("weekly_pct", "weekly_reset")
+        case .monthly: ("monthly_pct", "monthly_reset")
+        }
+        var stmt: OpaquePointer?
+        let sql = """
+        SELECT ts, \(pct), \(reset) FROM opencodego_snapshots
+        WHERE ts >= ? AND \(pct) IS NOT NULL AND \(reset) IS NOT NULL
+        ORDER BY ts;
+        """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, since)
+        var out: [QuotaCycleEstimator.Sample] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let ts = sqlite3_column_int64(stmt, 0)
+            out.append(.init(source: "opencodego", windowKey: window.rawValue, ts: ts,
+                             usedPct: sqlite3_column_double(stmt, 1),
+                             resetAt: ts + sqlite3_column_int64(stmt, 2),
+                             windowSeconds: window.seconds))
+        }
+        return out
     }
 
     func ogSnapshots(limit: Int = 200) -> [OGSnapshot] {

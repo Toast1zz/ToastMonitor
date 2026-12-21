@@ -483,6 +483,7 @@ final class CollectorEngine: @unchecked Sendable {
             ingest("hermes", root: HermesParser.home, preflight: { hermesDBs.contains { self.sourceChanged($0) } },
                    sourcePaths: hermesDBs.flatMap { [$0, $0 + "-wal"] },
                    scan: { HermesParser.scan(database: $0) }, signaturePaths: hermesDBs)
+
         }
         let ompFiles = FileScanner.listFiles(OmpParser.root, maxDepth: 3)
             .filter { $0.hasSuffix(".jsonl") }
@@ -500,18 +501,26 @@ final class CollectorEngine: @unchecked Sendable {
                scan: { AntigravityParser.scan(database: $0) },
                signaturePaths: antigravityDBs + [AntigravityParser.summariesPath])
 
-        // Antigravity on another computer, pulled over SSH into a mirror.
-        AntigravityRemoteSync.shared.maybeSync()
-        AntigravityRemoteSync.shared.withReadyMirror { mirror in
-            let mirrorDBs = AntigravityParser.conversationPaths(in: mirror.root)
-            let mirrorSummaries = AntigravityParser.summariesPath(in: mirror.root)
-            ingest("antigravity-ssh", preflight: {
-                       mirrorDBs.contains { self.sourceChanged($0) } || self.sourceChanged(mirrorSummaries)
+        // Tools on other devices (a VPS, a Steam Deck), pulled over SSH
+        // into mirrors and scanned with the local parsers.
+        DeviceSync.shared.maybeSyncAll()
+        DeviceSync.shared.withReadyMirrors { device, tool, root in
+            // Hermes in remote-feed mode already imports from its server.
+            if tool == .hermes && ToolKind.hermes.sourceIsRemote { return }
+            let dbs = tool.databases(in: root)
+            ingest("\(tool.rawValue)@\(device.id)", preflight: { dbs.contains { self.sourceChanged($0) } },
+                   sourcePaths: dbs.flatMap { [$0, $0 + "-wal"] },
+                   scan: { state in
+                       switch tool {
+                       case .antigravity:
+                           return AntigravityParser.scan(root: root, sourceInstance: device.sourceInstance,
+                                                         database: state)
+                       case .hermes:
+                           return HermesParser.scan(paths: dbs, sourceInstance: device.sourceInstance,
+                                                    database: state)
+                       }
                    },
-                   sourcePaths: mirrorDBs.flatMap { [$0, $0 + "-wal"] },
-                   scan: { AntigravityParser.scan(root: mirror.root, sourceInstance: mirror.sourceInstance,
-                                                  database: $0) },
-                   signaturePaths: mirrorDBs + [mirrorSummaries])
+                   signaturePaths: dbs)
         }
 
         // DeepSeek Harness: incremental raw event logs when a zstd CLI is
