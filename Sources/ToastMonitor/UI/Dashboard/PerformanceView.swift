@@ -179,7 +179,6 @@ struct PerformanceView: View {
                           title: { $0.rawValue }, accessibilityName: "Metric")
             DashSegmented(selection: speedModeBinding, options: SpeedMode.allCases,
                           title: { $0.rawValue }, accessibilityName: "Speed mode")
-                .help("Streaming: first token to last token. End-to-End: request to last token, including wait and thinking.")
             Spacer(minLength: 8)
             if isLoading, data != nil {
                 ProgressView().controlSize(.small)
@@ -335,7 +334,7 @@ struct PerformanceView: View {
             }
         }
 
-        let calendar = Calendar.current
+        let calendar = Calendar.app
         let today = calendar.startOfDay(for: now)
         let first = calendar.date(byAdding: .day, value: -((range.days ?? 90) - 1), to: today) ?? today
         let end = calendar.date(byAdding: .day, value: 1, to: today) ?? today
@@ -365,7 +364,7 @@ struct PerformanceView: View {
         c.month = (Int(key) / 100) % 100
         c.day = Int(key % 100)
         c.hour = 12
-        return Calendar.current.date(from: c)
+        return Calendar.app.date(from: c)
     }
 
     private static func speedText(_ v: Double?) -> String {
@@ -504,7 +503,7 @@ struct PerformanceView: View {
 
 
     static func dayKey(for date: Date) -> Int64 {
-        let c = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        let c = Calendar.app.dateComponents([.year, .month, .day], from: date)
         return Int64((c.year ?? 0) * 10_000 + (c.month ?? 0) * 100 + (c.day ?? 0))
     }
 
@@ -624,7 +623,6 @@ struct PerformanceView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help("Click to toggle · Option-click to isolate")
                 .accessibilityValue(on ? "Shown" : "Hidden")
             }
         }
@@ -754,44 +752,46 @@ struct PerformanceView: View {
                 ForEach(Self.sorted(rows, by: sort, speedMode: speedMode), id: \.model) { r in
                     let isHighlighted = activeHighlightModel == r.model
                     Divider()
-                    HStack(spacing: 20) {
-                        HStack(spacing: 8) {
-                            Circle().fill(r.color).frame(width: 8, height: 8)
-                            Text(r.model)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(r.provider)
-                            .font(TMType.regular(TMType.caption))
-                            .foregroundStyle(TMDesign.quiet)
-                            .lineLimit(1)
-                            .frame(width: 92, alignment: .leading)
-                        Text(Self.speedText(r.speed(for: speedMode)))
-                            .font(TMType.medium(TMType.body))
-                            .frame(width: 78, alignment: .trailing)
-                        Text(Self.ttftText(r.ttftMs))
-                            .foregroundStyle(TMDesign.quiet)
-                            .frame(width: 88, alignment: .trailing)
-                        Text(Self.ttftText(r.ttftP90Ms))
-                            .foregroundStyle(TMDesign.quiet)
-                            .frame(width: 78, alignment: .trailing)
-                        Text(Format.count(Int64(r.calls)))
-                            .foregroundStyle(TMDesign.quiet)
-                            .frame(width: 60, alignment: .trailing)
-                    }
-                    .font(TMType.regular(TMType.body))
-                    .tmMonospacedDigit()
-                    .padding(.horizontal, 6)
-                    .frame(height: Self.rowHeight - 1)
-                    .contentShape(Rectangle())
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isHighlighted ? Color.primary.opacity(0.05) : Color.clear)
-                    )
-                    .onTapGesture {
+                    Button {
                         pinnedModel = (pinnedModel == r.model) ? nil : r.model
+                    } label: {
+                        HStack(spacing: 20) {
+                            HStack(spacing: 8) {
+                                Circle().fill(r.color).frame(width: 8, height: 8)
+                                Text(r.model)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(r.provider)
+                                .font(TMType.regular(TMType.caption))
+                                .foregroundStyle(TMDesign.quiet)
+                                .lineLimit(1)
+                                .frame(width: 92, alignment: .leading)
+                            Text(Self.speedText(r.speed(for: speedMode)))
+                                .font(TMType.medium(TMType.body))
+                                .frame(width: 78, alignment: .trailing)
+                            Text(Self.ttftText(r.ttftMs))
+                                .foregroundStyle(TMDesign.quiet)
+                                .frame(width: 88, alignment: .trailing)
+                            Text(Self.ttftText(r.ttftP90Ms))
+                                .foregroundStyle(TMDesign.quiet)
+                                .frame(width: 78, alignment: .trailing)
+                            Text(Format.count(Int64(r.calls)))
+                                .foregroundStyle(TMDesign.quiet)
+                                .frame(width: 60, alignment: .trailing)
+                        }
+                        .font(TMType.regular(TMType.body))
+                        .tmMonospacedDigit()
+                        .padding(.horizontal, 6)
+                        .frame(height: Self.rowHeight - 1)
+                        .contentShape(Rectangle())
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(isHighlighted ? Color.primary.opacity(0.05) : Color.clear)
+                        )
                     }
+                    .buttonStyle(.plain)
                     .onHover { inside in
                         if inside {
                             hoveredModel = r.model
@@ -800,8 +800,6 @@ struct PerformanceView: View {
                         }
                     }
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel(r.model)
-                    .accessibilityAddTraits(.isButton)
                     .accessibilityAddTraits(pinnedModel == r.model ? .isSelected : [])
                 }
             }

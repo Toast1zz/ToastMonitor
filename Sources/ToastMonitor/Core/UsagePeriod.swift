@@ -1,24 +1,22 @@
 import Foundation
 
+extension Calendar {
+    /// The calendar every day, week and month in the app is counted in.
+    /// SQLite's day keys are Gregorian; with a Buddhist or Japanese system
+    /// calendar, `Calendar.current` would count other years and match none.
+    static var app: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        calendar.firstWeekday = Calendar.current.firstWeekday
+        return calendar
+    }
+}
+
 enum UsagePeriodMode: String, CaseIterable, Identifiable {
     case recent
     case calendar
 
     var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .recent: return "Recent windows"
-        case .calendar: return "Calendar periods"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .recent: return "Today, 7 Days, 30 Days, All Time"
-        case .calendar: return "Today, Weekly, Monthly, All Time"
-        }
-    }
 }
 
 enum UsagePeriodSlot: String, CaseIterable, Identifiable {
@@ -77,7 +75,7 @@ struct UsagePeriodConfiguration: Equatable {
     }
 
     func configuredCalendar() -> Calendar {
-        var calendar = Calendar.current
+        var calendar = Calendar.app
         calendar.firstWeekday = weekStart == .sunday ? 1 : 2
         calendar.minimumDaysInFirstWeek = 1
         return calendar

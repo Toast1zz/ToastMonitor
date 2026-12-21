@@ -34,8 +34,9 @@ final class RemoteDevicesTests: XCTestCase {
 
     func testEachToolPullsOnlyItsDatabases() {
         let ag = RemoteTool.antigravity.rsyncArguments(host: "deck@steamdeck.local", root: "/m")
-        XCTAssertEqual(ag.suffix(2), ["deck@steamdeck.local:.gemini/antigravity/", "/m/"])
-        XCTAssertTrue(ag.contains("--include=/conversations/*.db"))
+        XCTAssertEqual(ag.suffix(2), ["deck@steamdeck.local:.gemini/", "/m/"])
+        XCTAssertTrue(ag.contains("--include=/antigravity/conversations/*.db"))
+        XCTAssertTrue(ag.contains("--include=/antigravity-cli/conversations/*.db"))
         let hermes = RemoteTool.hermes.rsyncArguments(host: "hermes@my-vps", root: "/m/")
         XCTAssertEqual(hermes.suffix(2), ["hermes@my-vps:.hermes/", "/m/"])
         XCTAssertTrue(hermes.contains("--include=/profiles/*/state.db"))

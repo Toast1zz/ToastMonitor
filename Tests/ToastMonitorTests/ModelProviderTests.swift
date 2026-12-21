@@ -45,8 +45,5 @@ extension ModelProviderTests {
         for plan in ["openai", "chatgpt", "codex"] {
             XCTAssertEqual(SubscriptionSettingsSection.planColor(plan), colors[name])
         }
-        for percent in [5.0, 33.0] {
-            XCTAssertEqual(DashUsageBar.semanticTint(usedPercent: percent, base: TMDesign.openAI), colors[name])
-        }
     }
 }

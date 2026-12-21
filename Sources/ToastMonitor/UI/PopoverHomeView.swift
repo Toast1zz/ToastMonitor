@@ -9,7 +9,7 @@ private func dayFromKey(_ key: Int64) -> Date {
     c.year = Int(key / 10_000)
     c.month = Int(key / 100) % 100
     c.day = Int(key % 100)
-    return Calendar.current.date(from: c) ?? .distantPast
+    return Calendar.app.date(from: c) ?? .distantPast
 }
 
 /// "Aug 5" short date for hover readouts. Fixed en_US locale: the
@@ -370,7 +370,6 @@ struct PopoverHomeView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Click to switch compact or full count")
             HStack(spacing: 16) {
                 HeroChip(label: "Spent",
                          value: combinedSpentText,
@@ -603,7 +602,7 @@ struct PopoverHomeView: View {
             if fm.fileExists(atPath: OmpParser.root) { tools.append(.omp) }
             if fm.fileExists(atPath: DSHParser.projCachePath)
                 || !DSHParser.listSessionFiles().isEmpty { tools.append(.dsh) }
-            if fm.fileExists(atPath: AntigravityParser.conversationsDir) { tools.append(.antigravity) }
+            if !AntigravityParser.conversationPaths().isEmpty { tools.append(.antigravity) }
             let detected = tools
             DispatchQueue.main.async { detectedTools = detected }
         }
@@ -834,7 +833,7 @@ struct PopoverHomeView: View {
     /// Daily usage for the last 60 consecutive calendar days (today included),
     /// oldest first, padding idle days with 0.
     static func buildTrendSeries(heatmap: [Int64: Int64], now: Date,
-                                 calendar: Calendar = .current) -> [(key: Int64, tokens: Int64)] {
+                                 calendar: Calendar = .app) -> [(key: Int64, tokens: Int64)] {
         let today = calendar.startOfDay(for: now)
         var series: [(key: Int64, tokens: Int64)] = []
         series.reserveCapacity(60)
@@ -864,7 +863,7 @@ struct PopoverHomeView: View {
 
     /// Last 24 weeks; keys match heatmapData's local yyyymmdd days.
     private var activityWeeks: [[Int64?]] {
-        let calendar = Calendar.current
+        let calendar = Calendar.app
         let components = calendar.dateComponents([.year], from: now)
         let day = calendar.ordinality(of: .day, in: .year, for: now) ?? -1
         let key = "\(components.year ?? 0)-\(day)-\(TimeZone.current.identifier)-\(periodSettings.weekStart.rawValue)"
@@ -1101,7 +1100,7 @@ struct PopoverHomeView: View {
         } else if state.error != nil {
             status = "Error"
         } else if let sub {
-            status = "Subscribed · \(Format.money(sub.price))/mo"
+            status = "Subscribed · \(Format.money(sub.price))/\(SubscriptionMath.cycleSuffix(sub.cycle))"
         }
         let subtitle = state.secondary.map { "\(100 - $0.usedPercent)% \($0.shortLabel.lowercased()) left" }
         let subtitleCritical = state.secondary.map { 100 - $0.usedPercent < 20 } ?? false
@@ -1197,7 +1196,8 @@ struct PopoverHomeView: View {
                          resetSuffix: resetSuffix,
                          subtitle: breakdown.isEmpty ? nil : breakdown,
                          staleBadge: staleBadge,
-                         windows: [window("Weekly", state.usedPercent, reset: state.resetAt, duration: 7 * 86400)].compactMap { $0 },
+                         windows: [window("Weekly", state.usedPercent, reset: state.resetAt,
+                                          duration: state.windowSeconds.map(Int64.init) ?? 7 * 86400)].compactMap { $0 },
                          problem: state.error.map { RowProblem.from(service: name, error: $0, accountKey: "grok") })
     }
 
@@ -1538,9 +1538,9 @@ private struct TrendChartView: View {
                             switch phase {
                             case .active(let location):
                                 guard let date = proxy.value(atX: location.x, as: Date.self) else { return }
-                                let day = Calendar.current.startOfDay(for: date)
+                                let day = Calendar.app.startOfDay(for: date)
                                 if let hit = series.first(where: {
-                                    Calendar.current.isDate(dayFromKey($0.key), inSameDayAs: day)
+                                    Calendar.app.isDate(dayFromKey($0.key), inSameDayAs: day)
                                 }) {
                                     hoveredTrend = hit
                                 } else {
@@ -1971,18 +1971,12 @@ struct QuotaWindow {
         guard let cycle else { return nil }
         if showsRemaining {
             guard let left = cycle.estimatedRemainingTokens else { return nil }
-            return left == 0 ? "0 left" : "≈\(Format.compact(left)) left"
+            return left == 0 ? "0 left" : "\(Format.compact(left)) left"
         }
         if let total = cycle.estimatedTotalTokens, total > 0 {
-            return "\(Format.compact(cycle.localTokens)) / ≈\(Format.compact(total))"
+            return "\(Format.compact(cycle.localTokens)) / \(Format.compact(total))"
         }
         return cycle.localTokens > 0 ? "\(Format.compact(cycle.localTokens)) used" : nil
-    }
-
-    var roughProjectionNote: String? {
-        guard let cycle, cycle.isRoughProjection else { return nil }
-        let pct = Int(cycle.usedPercent.rounded())
-        return "Rough estimate from \(Format.compact(cycle.localTokens)) at \(pct)% used (not yet calibrated)."
     }
 
     /// What a number or bar shows, 0…100, in the selected used or remaining mode.
@@ -2016,14 +2010,6 @@ struct QuotaWindowLine: View {
         QuotaWindow.shownPercent(used: window.usedPercent, showsRemaining: showsRemaining)
     }
 
-    private var effectiveTint: Color {
-        DashUsageBar.semanticTint(usedPercent: window.usedPercent, base: tint)
-    }
-
-    private var valueColor: Color {
-        .primary
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             VStack(alignment: .leading, spacing: 4) {
@@ -2049,19 +2035,24 @@ struct QuotaWindowLine: View {
                     }
                     Text("\(Int(shownPercent.rounded()))%")
                         .font(TMType.number(TMType.caption, weight: .medium))
-                        .foregroundStyle(valueColor)
+                        .foregroundStyle(.primary)
                         .frame(minWidth: 28, alignment: .trailing)
                 }
                 QuotaBar(fillPercent: shownPercent,
-                         tint: effectiveTint,
+                         tint: tint,
                          elapsed: window.barElapsed(showsRemaining: showsRemaining))
             }
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
             .onTapGesture { onToggle?() }
+            .accessibilityActions {
+                if let onToggle {
+                    Button("\(isExpanded ? "Hide" : "Show") \(window.label) by model", action: onToggle)
+                }
+            }
 
             if isExpanded, let cycle = window.cycle {
-                QuotaCycleDrawer(cycle: cycle, roughNote: window.roughProjectionNote)
+                QuotaCycleDrawer(cycle: cycle)
                     .padding(.top, 2)
                     .transition(.opacity)
             }
@@ -2084,7 +2075,6 @@ struct QuotaWindowLine: View {
 /// show the usage actually recorded for each model in this window.
 private struct QuotaCycleDrawer: View {
     let cycle: QuotaCycleEstimator.CycleSummary
-    var roughNote: String? = nil
     private var showsUsage: Bool { cycle.modelCapacities.isEmpty }
 
     private var rows: [(name: String, color: Color, value: Int64)] {
@@ -2115,7 +2105,7 @@ private struct QuotaCycleDrawer: View {
                             }
                             .fixedSize()
                             DrawerShareBar(fraction: Double(row.value) / Double(most), tint: row.color)
-                            (Text((!showsUsage && row.value > 0 ? "≈" : "") + Format.compact(row.value))
+                            (Text(Format.compact(row.value))
                                 .font(TMType.number(TMType.micro, weight: .medium))
                                 .foregroundColor(.primary)
                              + Text(showsUsage ? " used" : " left")
@@ -2127,13 +2117,6 @@ private struct QuotaCycleDrawer: View {
                         }
                     }
                 }
-            }
-            if let roughNote {
-                Text(roughNote)
-                    .font(TMType.regular(TMType.micro))
-                    .foregroundStyle(TMDesign.quiet)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 2)
             }
         }
     }
@@ -2382,8 +2365,6 @@ private struct BreakdownModeToggleButton: View {
                 .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
-        .help(mode == .tools ? "Showing usage by tool — click to show by model"
-                             : "Showing usage by model — click to show by tool")
         .accessibilityLabel("Usage breakdown")
         .accessibilityValue(mode.title)
     }
@@ -2404,7 +2385,6 @@ private struct QuotaModeToggleButton: View {
                 .background(Color.primary.opacity(0.06), in: Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
-        .help("Switch between Used and Remaining quota display")
         .accessibilityLabel("Quota display mode")
         .accessibilityValue(showsRemaining ? "Remaining" : "Used")
     }

@@ -42,13 +42,41 @@ enum RemoteMirror {
         SHA256.hash(data: Data(host.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Identity of each database and its WAL, by path under `root`. rsync
+    /// replaces a file it transfers, so the inode tells even when the size
+    /// and the whole-second time it keeps are the same.
+    private static func fingerprints(_ paths: [String], under root: String) -> [String: String] {
+        func stamp(_ path: String) -> String {
+            FileScanner.fileStat(path).map { "\($0.identity):\($0.size):\($0.mtime)" } ?? "-"
+        }
+        return Dictionary(uniqueKeysWithValues: paths.map {
+            (String($0.dropFirst(root.count)), stamp($0) + "|" + stamp($0 + "-wal"))
+        })
+    }
+
+    /// Names this launch's staging copies, so another launch's are recognizable.
+    private static let stagingPrefix = ".pull-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(8))"
+
+    /// Quitting during a pull skips its cleanup and leaves a full copy behind.
+    static func removeAbandonedStaging(in parent: URL) {
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: parent.path)) ?? []
+        where name.hasPrefix(".pull-") && !name.hasPrefix(stagingPrefix) {
+            try? fm.removeItem(at: parent.appendingPathComponent(name))
+        }
+    }
+
     /// A failed pull or integrity check must leave the previous mirror intact.
+    /// Only databases the pull changed are checked again, and a pull that
+    /// changed nothing publishes nothing, so the collector stays idle.
     static func updateMirror(root: String, publication: NSLock,
                              databases: (String) -> [String],
                              transfer: (String) -> String?) -> String? {
         let fm = FileManager.default
         let target = URL(fileURLWithPath: root)
-        let staging = target.deletingLastPathComponent().appendingPathComponent(".pull-\(UUID().uuidString)")
+        let parent = target.deletingLastPathComponent()
+        removeAbandonedStaging(in: parent)
+        let staging = parent.appendingPathComponent("\(stagingPrefix)-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: staging) }
         do {
             if fm.fileExists(atPath: root) {
@@ -61,14 +89,20 @@ enum RemoteMirror {
             for db in databases(staging.path) {
                 if fm.fileExists(atPath: db + "-shm") { try fm.removeItem(atPath: db + "-shm") }
             }
+            let verified = fm.fileExists(atPath: staging.path + "/.verified")
+                ? fingerprints(databases(staging.path), under: staging.path) : [:]
             if let failure = transfer(staging.path) { return failure }
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: staging.path)
             let paths = databases(staging.path)
+            let pulled = fingerprints(paths, under: staging.path)
             guard !paths.isEmpty, paths.allSatisfy({
                 let url = URL(fileURLWithPath: $0)
+                let name = String($0.dropFirst(staging.path.count))
                 return (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false
-                    && DataMaintenance.isSQLiteFile(url) && DataMaintenance.passesIntegrityCheck(url)
+                    && (pulled[name] == verified[name]
+                        || DataMaintenance.isSQLiteFile(url) && DataMaintenance.passesIntegrityCheck(url))
             }) else { return "Incomplete or unreadable SQLite mirror" }
+            if pulled == verified { return nil }
             try Data().write(to: staging.appendingPathComponent(".verified"), options: .atomic)
             return publication.withLock {
                 let flags = fm.fileExists(atPath: root) ? RENAME_SWAP : RENAME_EXCL

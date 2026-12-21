@@ -5,11 +5,16 @@ import SQLite3
 ///  - ~/.codex/state_5.sqlite  `threads` table: session metadata (title, model, cwd, timestamps)
 ///  - ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl  `event_msg` token_count events
 ///    carrying total_token_usage (cumulative) and last_token_usage (per-turn delta).
+///  - Codex later moves rollouts to ~/.codex/archived_sessions and compresses them to `.jsonl.zst`.
 enum CodexParser {
 
     static var sessionsRoot: String {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".codex/sessions").path
+    }
+    static var archivedRoot: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex/archived_sessions").path
     }
     static var stateDBPath: String {
         FileManager.default.homeDirectoryForCurrentUser
@@ -29,6 +34,43 @@ enum CodexParser {
               let r = Range(match.range(at: 1), in: stem)
         else { return nil }
         return String(stem[r])
+    }
+
+    private struct Archives {
+        let files: [String]
+        let scope: UInt64
+        let unread: [String]
+    }
+    private nonisolated(unsafe) static var archives: Archives?
+
+    /// Archived or compressed rollouts whose original was never read, as when
+    /// Codex was used before this app. Needs the `zstd` CLI for the
+    /// compressed ones. Worked out again only when a file appears or goes.
+    static func unreadArchives(sessions: String = sessionsRoot, archived: String = archivedRoot,
+                               database: any ParserStateStore = Database.shared) -> [String] {
+        var files = FileScanner.listFiles(archived, maxDepth: 4)
+        if Zstd.executablePath() != nil {
+            files += FileScanner.listFiles(sessions, maxDepth: 4, extensions: ["zst"])
+                + FileScanner.listFiles(archived, maxDepth: 4, extensions: ["zst"])
+        }
+        let scope = database.cacheScopeID
+        return threadsLock.withLock {
+            if let archives, archives.files == files, archives.scope == scope { return archives.unread }
+            let unread = files.filter { file in
+                let plain = plainPath(file)
+                let name = (plain as NSString).lastPathComponent
+                // rollout-<YYYY>-<MM>-<DD>T… was written to sessions/YYYY/MM/DD.
+                let date = name.dropFirst("rollout-".count).prefix(10).replacingOccurrences(of: "-", with: "/")
+                return !(["\(sessions)/\(date)/\(name)"] + (plain == file ? [] : [plain]))
+                    .contains { database.scanState($0).mtime != 0 }
+            }
+            archives = Archives(files: files, scope: scope, unread: unread)
+            return unread
+        }
+    }
+
+    private static func plainPath(_ path: String) -> String {
+        path.hasSuffix(".zst") ? String(path.dropLast(4)) : path
     }
 
     /// Session id to rebuild during the v7 recount. A stored `sid` wins over
@@ -147,6 +189,7 @@ enum CodexParser {
     static func resetCaches() {
         threadsLock.lock()
         threadsCache = nil
+        archives = nil
         lastEmittedThreadsKey.removeAll()
         threadsLock.unlock()
     }
@@ -234,12 +277,24 @@ enum CodexParser {
             guard let st = FileScanner.fileStat(file) else { continue }
             let prev = database.scanState(file)
             if prev.size == st.size && prev.mtime == st.mtime && prev.identity == st.identity { continue }
+            var readable = file
+            if file.hasSuffix(".zst") {
+                readable = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("toastmonitor-\(UUID().uuidString).jsonl").path
+            }
+            defer { if readable != file { try? FileManager.default.removeItem(atPath: readable) } }
+            if readable != file, !Zstd.decompress(file: file, to: readable) {
+                // An archive never changes, so report it once and move on.
+                database.noteSkippedSourcePath(file)
+                database.setScanState(file, size: st.size, mtime: st.mtime, identity: st.identity, context: nil)
+                continue
+            }
             let pendingRewrite = FileScanner.contextNeedsFullRescan(prev.context)
             let sameAppendOnlyFile = FileScanner.isAppendOnly(path: file, stat: st, previous: prev)
             let offset = sameAppendOnlyFile ? prev.size : 0
             // Parse context before the single pass so an append resumes the
             // cumulative total and does not count a repeated snapshot again.
-            var sid = sessionID(fromRolloutName: (file as NSString).lastPathComponent) ?? ""
+            var sid = sessionID(fromRolloutName: (plainPath(file) as NSString).lastPathComponent) ?? ""
             var model: String?
             var provider: String?
             var cwd: String?
@@ -265,7 +320,8 @@ enum CodexParser {
             var objectCount = 0
             var resumedWithoutBaseline = offset > 0 && lastTotal == nil
             let fallbackTs = st.mtime / 1_000_000_000
-            let newOffset = FileScanner.forEachNewJSONLine(path: file, fromOffset: offset, maxOffset: st.size) { item in
+            let readOffset = FileScanner.forEachNewJSONLine(path: readable, fromOffset: offset,
+                                                            maxOffset: readable == file ? st.size : nil) { item in
                 objectCount += 1
                 let obj = item.obj
                 let type = obj["type"] as? String
@@ -303,12 +359,13 @@ enum CodexParser {
                                 guard total.grew(beyond: previous) else { return }
                                 counted = total.delta(from: previous)
                             }
-                        } else if resumedWithoutBaseline {
-                            // Saved state predates the running total: adopt this
-                            // total as the baseline and count only its own turn.
-                            counted = (info["last_token_usage"] as? [String: Any]).map(TokenTotals.from)
+                        } else if let last = info["last_token_usage"] as? [String: Any] {
+                            // A forked or continued session starts from the
+                            // total it inherited, so the first snapshot is a
+                            // baseline and only its own request is new.
+                            counted = TokenTotals.from(last)
                         } else {
-                            counted = total
+                            counted = resumedWithoutBaseline ? nil : total
                         }
                         resumedWithoutBaseline = false
                         lastTotal = total
@@ -354,6 +411,7 @@ enum CodexParser {
                     updated = max(updated, ts)
                 }
             }
+            let newOffset = readable == file ? readOffset : st.size
             if DebugLog.enabled {
                 NSLog("[ToastMonitor][codex] %@ prev=(%lld,%lld) now=(%lld,%lld) objs=%d", (file as NSString).lastPathComponent, prev.size, prev.mtime, st.size, st.mtime, objectCount)
             }

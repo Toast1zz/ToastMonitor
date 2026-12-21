@@ -25,7 +25,7 @@ final class UpdateManager: ObservableObject {
     /// (resolution lag), both of which showed stale data in practice.
     static let endpoint = URL(string: "https://toast1zz.github.io/ToastMonitor/appcast.json")!
     /// Ed25519 public key (raw, 32 bytes) of the release signing key.
-    static let publicKey = Data(hex: "4381a84e55358fe6a10dbd58be54a10e7b16b7f7d9b2c290e42ea6c5125b1d70")
+    nonisolated static let publicKey = Data(hex: "4381a84e55358fe6a10dbd58be54a10e7b16b7f7d9b2c290e42ea6c5125b1d70")
     /// Trusted signing Team IDs for in-place updates (supports certificate rotation,
     /// e.g., transitioning from personal Apple Development to Developer ID).
     nonisolated static let trustedTeamIDs: Set<String> = ["N6EN6RZKF2"]
@@ -518,16 +518,6 @@ final class UpdateManager: ObservableObject {
         return teamID
     }
 
-    nonisolated static func parseTeamIdentifier(_ output: String) -> String? {
-        let prefix = "TeamIdentifier="
-        guard let line = output.split(whereSeparator: \.isNewline)
-            .first(where: { $0.hasPrefix(prefix) }) else { return nil }
-        let teamID = line.dropFirst(prefix.count)
-        guard teamID.count == 10,
-              teamID.allSatisfy({ $0.isASCII && ($0.isUppercase || $0.isNumber) })
-        else { return nil }
-        return String(teamID)
-    }
 }
 
 private extension Data {

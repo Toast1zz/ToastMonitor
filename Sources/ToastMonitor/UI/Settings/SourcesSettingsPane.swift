@@ -15,9 +15,6 @@ struct SourcesSettingsPane: View {
     @ObservedObject private var remote = HermesRemoteClient.shared
     @State private var feedURL = ""
     @State private var sources: [ToolKind: Bool] = [:] // tool -> isRemote (draft)
-    /// Effective sources, loaded on appear and updated on change. Reading
-    /// tool.sourceIsRemote in body would hit the DB per tool per render.
-    @State private var effectiveSources: [ToolKind: Bool] = [:]
     @State private var saved = false
     @State private var feedError: String?
     @State private var feedDisabled = false
@@ -50,7 +47,7 @@ struct SourcesSettingsPane: View {
 
         DevicesSection()
 
-        CollectorStatusSection(remoteSources: effectiveSources)
+        CollectorStatusSection()
     }
 
     private var dataSourcesSection: some View {
@@ -70,7 +67,7 @@ struct SourcesSettingsPane: View {
                     }
                 } else {
                     LabeledContent {
-                        Text(tool == .antigravity ? "Local + optional SSH" : "Local only")
+                        Text("Local")
                     } label: {
                         sourceLabel(tool)
                     }
@@ -172,7 +169,6 @@ struct SourcesSettingsPane: View {
         feedURL = remote.feedURL
         for t in tools {
             sources[t] = t.sourceIsRemote
-            effectiveSources[t] = t.sourceIsRemote
         }
     }
 
@@ -190,13 +186,11 @@ struct SourcesSettingsPane: View {
                             remote.reloadConfiguration()
                             CollectorEngine.shared.scheduleScan(force: true)
                             sources[tool] = newValue
-                            effectiveSources[tool] = newValue
                             sourceSaved[tool] = true
                             sourceFailed[tool] = nil
                         } else {
                             let persisted = tool.sourceIsRemote
                             sources[tool] = persisted
-                            effectiveSources[tool] = persisted
                             sourceFailed[tool] = true
                             sourceSaved[tool] = nil
                         }

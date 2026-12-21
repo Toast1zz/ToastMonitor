@@ -24,7 +24,7 @@ final class UIStateTests: XCTestCase {
 
     func testHealthStatusPrecedenceIsStable() {
         let failed = TMHealthStatus(brokenCount: 1, staleCount: 5, lastScan: 1)
-        XCTAssertEqual(failed.text, "1 source error")
+        XCTAssertEqual(failed.text, "1 source failed")
         let stale = TMHealthStatus(brokenCount: 0, staleCount: 1, lastScan: 1)
         XCTAssertEqual(stale.text, "1 source stale")
         let synced = TMHealthStatus(brokenCount: 0, staleCount: 0, lastScan: 1)
@@ -183,14 +183,6 @@ final class UIStateTests: XCTestCase {
         XCTAssertEqual(SessionTitle.clean("  plain  "), "plain")
         XCTAssertEqual(SessionTitle.display(title: nil, project: "demo"), "demo")
         XCTAssertEqual(SessionTitle.display(title: "", project: nil), "Untitled session")
-    }
-
-    func testDashUsageBarSemanticTintThresholds() {
-        let base = TMDesign.accent
-        XCTAssertEqual(DashUsageBar.semanticTint(usedPercent: 79.9, base: base), base)
-        XCTAssertEqual(DashUsageBar.semanticTint(usedPercent: 80.0, base: base), base)
-        XCTAssertEqual(DashUsageBar.semanticTint(usedPercent: 89.9, base: base), base)
-        XCTAssertEqual(DashUsageBar.semanticTint(usedPercent: 90.0, base: base), base)
     }
 
     func testAppStateExposesInMemoryBillingHelpers() {

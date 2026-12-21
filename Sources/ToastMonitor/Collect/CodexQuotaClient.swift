@@ -28,6 +28,7 @@ final class CodexQuotaClient: ObservableObject {
 
         static func shortLabel(for seconds: Int?) -> String {
             guard let s = seconds else { return "Limit" }
+            if s >= 28 * 86400 { return "Monthly" }
             if s >= 7 * 86400 { return "Weekly" }
             if s >= 86400 { return "\(s / 86400)d" }
             if s >= 3600 { return "\(s / 3600)h" }
@@ -36,6 +37,7 @@ final class CodexQuotaClient: ObservableObject {
 
         static func longLabel(for seconds: Int?) -> String {
             guard let s = seconds else { return "limit" }
+            if s >= 28 * 86400 { return "monthly" }
             if s >= 7 * 86400 { return "weekly" }
             if s >= 86400 { return "every \(s / 86400) days" }
             if s >= 3600 { return "every \(s / 3600) hours" }
@@ -368,7 +370,7 @@ enum CodexPlanName {
     /// up to ~$25), Pro $200. Business is per-seat and overlaps Plus, so it
     /// is left to the API or a custom name.
     static func tier(subscription: Database.Subscription) -> String? {
-        let monthly = subscription.cycle == "yearly" ? subscription.price / 12 : subscription.price
+        let monthly = SubscriptionMath.monthlyPrice(subscription)
         guard monthly.isFinite, monthly > 0 else { return nil }
         if monthly < 14 { return "Go" }
         if monthly < 100 { return "Plus" }

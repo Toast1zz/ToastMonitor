@@ -94,7 +94,7 @@ final class AuditWave1And2RegressionTests: XCTestCase {
         XCTAssertEqual(p, 4.0, accuracy: 0.0001)
         XCTAssertEqual(try XCTUnwrap(Pricing.estimate(model: "Claude Opus 5.5 (Medium)", input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0)), 4.0, accuracy: 0.0001)
         XCTAssertEqual(try XCTUnwrap(Pricing.estimate(model: "claude-sonnet-4-5@20250929", input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0)), 3.0, accuracy: 0.0001)
-        XCTAssertEqual(try XCTUnwrap(Pricing.estimate(model: "gemini-3-flash", input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0)), 0.3, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(Pricing.estimate(model: "gemini-3-flash", input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0)), 0.5, accuracy: 0.0001)
         XCTAssertEqual(try XCTUnwrap(Pricing.estimate(model: "grok-3", input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0)), 3.0, accuracy: 0.0001)
         XCTAssertEqual(try XCTUnwrap(Pricing.estimate(model: "o1", input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0)), 15.0, accuracy: 0.0001)
         XCTAssertNil(Pricing.estimate(model: "claude-sonnet-4-extra", input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0))

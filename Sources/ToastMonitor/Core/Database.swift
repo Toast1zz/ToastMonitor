@@ -222,13 +222,13 @@ final class Database: @unchecked Sendable {
         return d
     }
 
-    /// Closes the underlying SQLite handle. Safe to call more than once:
-    /// after the first close the handle is nil and later calls are no-ops.
-    /// Tests call this in teardown so temp db/-wal/-shm files can be removed.
     private var lastBackfillAttempt: Int64 = 0
     private var lastPruneAttempt: Int64 = 0
     private var lastVacuumAttempt: Int64 = 0
 
+    /// Closes the underlying SQLite handle. Safe to call more than once:
+    /// after the first close the handle is nil and later calls are no-ops.
+    /// Tests call this in teardown so temp db/-wal/-shm files can be removed.
     func close() {
         lock.lock(); defer { lock.unlock() }
         guard let db else { return }
@@ -653,7 +653,12 @@ final class Database: @unchecked Sendable {
         if n == 0 {
             // A buggy pre-release may already contain duplicate event IDs.
             // Keep every row and make the later row's identity deterministic
-            // before creating the unique index.
+            // before creating the unique index. Once it exists there are none.
+            var hasIndex = false
+            if sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_turns_event';", -1, &stmt, nil) == SQLITE_OK {
+                hasIndex = sqlite3_step(stmt) == SQLITE_ROW
+                sqlite3_finalize(stmt)
+            }
             let repairDuplicates = """
             UPDATE turns SET event_id = event_id || ':dedup:' || id
             WHERE event_id IS NOT NULL AND EXISTS (
@@ -661,7 +666,7 @@ final class Database: @unchecked Sendable {
               WHERE t2.tool = turns.tool AND t2.event_id = turns.event_id AND t2.id < turns.id
             );
             """
-            if !execChecked(repairDuplicates)
+            if (!hasIndex && !execChecked(repairDuplicates))
                 || !execChecked("CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_event ON turns(tool, event_id) WHERE event_id IS NOT NULL;") {
                 rollbackOrPoison()
                 startupHadError = true
@@ -1217,7 +1222,7 @@ final class Database: @unchecked Sendable {
            OR excluded.reasoning_tokens > turns.reasoning_tokens
            OR excluded.cache_read > turns.cache_read
            OR excluded.cache_write > turns.cache_write
-           OR (turns.cache_write_1h IS NULL AND excluded.cache_write_1h IS NOT NULL);
+           OR excluded.cache_write_1h > COALESCE(turns.cache_write_1h, -1);
         """
         let replaceSQL = """
         INSERT INTO turns (\(columns)) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -1434,6 +1439,19 @@ final class Database: @unchecked Sendable {
     func upsertSessions(_ sessions: [SessionInfo]) -> Bool {
         var changed = 0
         return upsertSessions(sessions, changed: &changed)
+    }
+
+    /// Hermes can delete a session's row and keep its usage by route.
+    /// Without one here its calls would be missing from the session list.
+    func addMissingHermesSessions() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return execChecked("""
+        INSERT OR IGNORE INTO sessions (tool, session_id, created, updated)
+        SELECT tool, session_id, MIN(ts), MAX(ts) FROM turns t
+        WHERE tool = 'hermes'
+          AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.tool = t.tool AND s.session_id = t.session_id)
+        GROUP BY tool, session_id;
+        """)
     }
 
     func upsertSessions(_ sessions: [SessionInfo], changed: inout Int) -> Bool {
@@ -1662,7 +1680,7 @@ final class Database: @unchecked Sendable {
     private func replayUsage(claude: [String], codex: [String], dsh: [String], migration: Bool) -> Bool {
         let paths = claude + codex + dsh
         let priorStates = scanStates()
-        let staged = StagedParserStateStore(database: self, sourcePaths: [], replay: true)
+        let staged = StagedParserStateStore(database: self, replay: true)
         if migration && staged.setting("usage_recount_v7") != "pending" { return true }
         for tool in [ToolKind.claude, .codex, .dsh] { _ = staged.setting(tool.sourceKey) }
         var turns: [TurnRecord] = []
@@ -1746,14 +1764,6 @@ final class Database: @unchecked Sendable {
         }
     }
 
-    /// Fills in costs that were never computed: a model the table has since
-    /// learned, or tokens merged from two snapshots. A cost already stored is
-    /// history and stays when `Pricing.version` changes, except for
-    /// `Pricing.correctedModels`, whose old entries were simply wrong. Claude
-    /// rows with an unknown one-hour share are not repriced, because the
-    /// five-minute rate would understate them. Unknown models are stamped so a
-    /// cost of zero is not selected again until the table changes; a known
-    /// model whose computed price is also zero gets `Pricing.zeroCostStamp`.
     /// One-time, idempotent: older Oh My Pi rows stored the provider's
     /// `usage.cost.total` but always labelled it `estimated`. Only rows with
     /// a stored positive cost are relabelled; cost values are not changed
@@ -1790,6 +1800,14 @@ final class Database: @unchecked Sendable {
       );
     """
 
+    /// Fills in costs that were never computed: a model the table has since
+    /// learned, or tokens merged from two snapshots. A cost already stored is
+    /// history and stays when `Pricing.version` changes, except for
+    /// `Pricing.corrections`, whose old entries were simply wrong. Claude
+    /// rows with an unknown one-hour share are not repriced, because the
+    /// five-minute rate would understate them. Unknown models are stamped so a
+    /// cost of zero is not selected again until the table changes; a known
+    /// model whose computed price is also zero gets `Pricing.zeroCostStamp`.
     func backfillCosts() {
         lock.lock(); defer { lock.unlock() }
         guard let db else { return }
@@ -1839,9 +1857,9 @@ final class Database: @unchecked Sendable {
         sqlite3_finalize(unversionedStmt)
 
         let needsCorrectionPass = setting("pricing_correction_applied") != Pricing.correctionRevision
-            && !Pricing.correctedModels.isEmpty
         if needsCorrectionPass {
-            let corrected = Pricing.correctedModels.map { _ in "model LIKE ?" }.joined(separator: " OR ")
+            let corrected = Pricing.corrections.map { _ in "(model LIKE ? AND pricing_version < ?)" }
+                .joined(separator: " OR ")
             let correctionSelect = """
             SELECT id, model, input_tokens, output_tokens, cache_read, cache_write, tool, cost_quality, cache_write_1h,
                    pricing_version IS NOT NULL AND cost != 0
@@ -1850,13 +1868,14 @@ final class Database: @unchecked Sendable {
               AND cost != 0
               AND cost_quality = 'estimated'
               AND (tool != 'claude' OR cache_write = 0 OR cache_write_1h IS NOT NULL)
-              AND (pricing_version < ? AND (\(corrected)));
+              AND (\(corrected));
             """
             var corrStmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, correctionSelect, -1, &corrStmt, nil) == SQLITE_OK else { return }
-            sqlite3_bind_text(corrStmt, 1, (Pricing.correctionRevision as NSString).utf8String, -1, SQLITE_TRANSIENT)
-            for (index, pattern) in Pricing.correctedModels.enumerated() {
-                sqlite3_bind_text(corrStmt, Int32(index + 2), (pattern as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            for (index, correction) in Pricing.corrections.enumerated() {
+                let slot = Int32(index * 2 + 1)
+                sqlite3_bind_text(corrStmt, slot, (correction.pattern as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(corrStmt, slot + 1, (correction.fixedIn as NSString).utf8String, -1, SQLITE_TRANSIENT)
             }
             collectRows(corrStmt)
             sqlite3_finalize(corrStmt)
@@ -1882,7 +1901,7 @@ final class Database: @unchecked Sendable {
                 // A correction fixes a wrong table entry. The long-context
                 // charge is a newer rule, and history does not take it on.
                 let skipsLongContext = r.alreadyPriced
-                    && Pricing.price(for: r.model)?.longPromptThreshold == Pricing.longContextThreshold
+                    && Pricing.price(for: r.model)?.longPrompt?.threshold == Pricing.gptLongContext.threshold
                 if let cost = Pricing.estimate(model: r.model, input: r.input, output: r.output,
                                                cacheRead: r.cr, cacheWrite: r.cw - min(r.cw1h, r.cw),
                                                inputIncludesCache: r.includesCache,
@@ -2183,12 +2202,7 @@ final class Database: @unchecked Sendable {
         var out: [ToolTotals] = []
         guard let db else { return out }
         var stmt: OpaquePointer?
-        // Codex cost is covered by a ChatGPT/Codex subscription: keep the
-        // token row but zero its cost so it cannot appear as API spend.
-        let codexCovered = codexBilledBySubscription()
-        let costSum = codexCovered
-            ? "SUM(CASE WHEN tool = 'codex' THEN 0.0 ELSE cost END)"
-            : "SUM(cost)"
+        let costSum = self.costSum
         let sql = """
         SELECT tool, SUM(input_tokens), SUM(output_tokens), SUM(cache_read), SUM(cache_write), \(costSum), SUM(n)
         FROM (\(usageSource)) GROUP BY tool ORDER BY \(costSum) DESC;
@@ -2504,9 +2518,10 @@ final class Database: @unchecked Sendable {
     /// Weekly WAL checkpoint + VACUUM. Deletes/updates (clearAllData,
     /// snapshot prune, resetLocalUsage) never shrink the SQLite file, so a
     /// long-running store grows unbounded. Gated weekly AND on file size so
-    /// small stores skip the work entirely. Caller must hold the lock; it is
-    /// invoked from the snapshot-insert path that already gates hourly.
-    private func optimizeIfDue() {
+    /// small stores skip the work entirely. The collector calls it after a scan.
+    func optimizeIfDue() {
+        lock.lock(); defer { lock.unlock() }
+        guard db != nil else { return }
         let now = Int64(Date().timeIntervalSince1970)
         let last = max(Int64(setting("vacuum_last") ?? "0") ?? 0, lastVacuumAttempt)
         if last > 0, now - last < 7 * 86400 { return }
@@ -2554,7 +2569,6 @@ final class Database: @unchecked Sendable {
         if rc != SQLITE_DONE { markTransactionWriteFailure(); return false }
         noteORCredit(ts: s.ts, value: s.creditsUsage)
         pruneSnapshotsIfDue()
-        optimizeIfDue()
         return true
     }
 
@@ -3720,7 +3734,8 @@ final class Database: @unchecked Sendable {
                                                     "openrouter_snapshots", "opencodego_snapshots", "subscriptions", "settings"]
     private static let restoreTables = ["turns", "sessions", "scan_state", "session_totals",
                                         "openrouter_snapshots", "opencodego_snapshots", "subscriptions", "settings",
-                                        "claude_quota_samples", "perf_samples", "perf_cursors", "deepseek_balance_samples"]
+                                        "claude_quota_samples", "quota_samples", "perf_samples", "perf_cursors",
+                                        "deepseek_balance_samples"]
 
     private struct ColumnMeta {
         let type: String
@@ -3897,7 +3912,7 @@ final class Database: @unchecked Sendable {
     }
 
     private func startOfDay(daysAgo: Int, now: Date = Date()) -> Int64 {
-        let cal = Calendar.current
+        let cal = Calendar.app
         let today = cal.startOfDay(for: now)
         guard let day = cal.date(byAdding: .day, value: -daysAgo, to: today) else {
             return Int64(today.timeIntervalSince1970)
@@ -3913,19 +3928,12 @@ final class Database: @unchecked Sendable {
         var out: Int64 = 0
         if sqlite3_step(stmt) == SQLITE_ROW { out = sqlite3_column_int64(stmt, 0) }
         sqlite3_finalize(stmt)
-        // CollectorEngine stamps a heartbeat on every scan (idle or not);
-        // take the newer of the two so the UI reports real freshness.
+        // CollectorEngine stamps a heartbeat on every scan that found usage;
+        // take the newer of the two.
         let beat = Int64(setting("last_scan_heartbeat") ?? "0") ?? 0
         return max(out, beat)
     }
 
-    /// Cheap data-version stamp: every write that changes a snapshot (turns,
-    /// quota snapshots, subscriptions, scan heartbeat) shows up in a count or
-    /// max timestamp, so snapshot caches recompute only when it changes.
-    /// Includes the local date so "today" rolls over at midnight.
-    /// turns uses MAX(id) (O(1)) rather than COUNT(*): inserts grow it but
-    /// deletes do not, so clearAllData/resetLocalUsage/restore must bump
-    /// `data_version` explicitly.
     /// When the first turn was recorded, or nil with no turns.
     func firstTurnTs() -> Int64? {
         lock.lock(); defer { lock.unlock() }
@@ -3949,12 +3957,19 @@ final class Database: @unchecked Sendable {
         return sqlite3_step(stmt) == SQLITE_ROW
     }
 
+    /// Cheap data-version stamp: every write that changes a snapshot (turns,
+    /// quota snapshots, subscriptions, scan heartbeat) shows up in a count or
+    /// max timestamp, so snapshot caches recompute only when it changes.
+    /// Includes the local date so "today" rolls over at midnight.
+    /// turns uses MAX(id) (O(1)) rather than COUNT(*): inserts grow it but
+    /// deletes do not, so clearAllData/resetLocalUsage/restore must bump
+    /// `data_version` explicitly.
     func dataVersionKey() -> String {
         lock.lock(); defer { lock.unlock() }
         guard let db else { return "closed" }
         var stmt: OpaquePointer?
         let sql = """
-        SELECT (SELECT COALESCE(MAX(id),0) || ':' || COALESCE(MAX(ts),0) FROM turns)
+        SELECT (SELECT COALESCE(MAX(id),0) FROM turns) || ':' || (SELECT COALESCE(MAX(ts),0) FROM turns)
             || '|' || (SELECT COUNT(*) || ':' || COALESCE(MAX(ts),0) FROM opencodego_snapshots)
             || '|' || (SELECT COUNT(*) || ':' || COALESCE(MAX(ts),0) FROM openrouter_snapshots)
             || '|' || (SELECT COUNT(*) || ':' || COALESCE(MAX(ts),0) FROM deepseek_balance_samples)
@@ -3999,7 +4014,7 @@ final class Database: @unchecked Sendable {
     /// day grouping stays exact in any time zone.
     static let rollupBucketSeconds: Int64 = 900
     /// Bump when the rollup table or trigger definitions change.
-    private static let rollupSchemaVersion = "7"
+    private static let rollupSchemaVersion = "8"
 
     /// Test hook: false routes every aggregate through raw `turns` rows, the
     /// reference the rollup path must match exactly.
@@ -4018,27 +4033,27 @@ final class Database: @unchecked Sendable {
          longPromptSQL(row)]
     }
 
+    private static func promptSQL(_ row: String) -> String {
+        """
+        (CASE WHEN \(row).tool = 'codex' THEN MAX(\(row).input_tokens, \(row).cache_read) \
+        ELSE \(row).input_tokens + \(row).cache_read END + \(row).cache_write)
+        """
+    }
+
     /// Whether a row's prompt is in its model's long tier. It is part of the
     /// key because a sum of many prompts cannot tell afterwards. Limited to the
     /// models that have a tier, so other rows do not split. Same prompt as
     /// `Pricing.estimate`: Codex input already includes its cache reads.
     private static func longPromptSQL(_ row: String) -> String {
-        let prompt = """
-        CASE WHEN \(row).tool = 'codex' THEN MAX(\(row).input_tokens, \(row).cache_read) \
-        ELSE \(row).input_tokens + \(row).cache_read END + \(row).cache_write
-        """
-        let longContext = """
-        ((\(row).model LIKE '%gpt-6.3-astra%' OR \(row).model LIKE '%gpt-6.2-astra%' \
-        OR \(row).model LIKE '%gpt-6.1-sol%' OR \(row).model LIKE '%gpt-6.1-terra%' \
-        OR \(row).model LIKE '%gpt-6-astra%' OR \(row).model LIKE '%gpt-6-sol%' OR \(row).model LIKE '%gpt-6-luna%' \
-        OR \(row).model LIKE '%gpt-5.6%' OR \(row).model LIKE '%gpt-5.5%' OR \(row).model LIKE '%gpt-5.4%') \
-        AND \(row).model NOT LIKE '%mini%' AND \(row).model NOT LIKE '%nano%' AND \(row).model NOT LIKE '%cyber%')
-        """
-        return """
-        COALESCE(((\(row).model LIKE '%haiku-5-5%' OR \(row).model LIKE '%haiku-5.5%') \
-        AND \(prompt) > \(Pricing.longPromptThreshold)) \
-        OR (\(longContext) AND \(prompt) > \(Pricing.longContextThreshold)), 0)
-        """
+        let prompt = promptSQL(row)
+        func like(_ patterns: [String], _ op: String, _ joiner: String) -> String {
+            patterns.map { "\(row).model \(op) '\(Pricing.likePattern($0))'" }.joined(separator: joiner)
+        }
+        let tiers = Pricing.longPromptTiers.map { tier in
+            let except = tier.except.isEmpty ? "" : " AND " + like(tier.except, "NOT LIKE", " AND ")
+            return "((\(like(tier.models, "LIKE", " OR ")))\(except) AND \(prompt) > \(tier.threshold))"
+        }
+        return "COALESCE(\(tiers.joined(separator: " OR ")), 0)"
     }
 
     /// `cache_write_1h` is NULL until known, and sums treat that as zero.

@@ -61,6 +61,10 @@ enum PerfCollector {
         for path in AntigravityParser.conversationPaths() {
             scanAntigravity(path: path, database: database)
         }
+        DeviceSync.shared.withReadyMirrors { _, tool, root in
+            guard tool == .antigravity else { return }
+            for path in AntigravityParser.conversationPaths(in: root) { scanAntigravity(path: path, database: database) }
+        }
         let hourAgoMs = Int64(Date().timeIntervalSince1970 * 1000) - 3_600_000
         database.pruneIncompletePerfSamples(before: hourAgoMs)
         if database.dataVersionKey() != beforeVersion {

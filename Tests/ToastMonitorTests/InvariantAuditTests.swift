@@ -155,17 +155,20 @@ extension InvariantAuditTests {
             func publish() -> String? {
                 RemoteMirror.updateMirror(root: mirror, publication: lock,
                                           databases: RemoteTool.antigravity.databases(in:)) { staging in
-                    db.backup(to: AntigravityParser.summariesPath(in: staging)) ? nil : "backup failed"
+                    try? FileManager.default.createDirectory(atPath: staging + "/antigravity-cli",
+                                                             withIntermediateDirectories: true)
+                    return db.backup(to: AntigravityParser.summariesPath(in: staging + "/antigravity-cli"))
+                        ? nil : "backup failed"
                 }
             }
             XCTAssertTrue(db.setSetting("sentinel", "original"))
             XCTAssertNil(publish())
-            let target = AntigravityParser.summariesPath(in: mirror)
+            let target = AntigravityParser.summariesPath(in: mirror + "/antigravity-cli")
             let original = try Data(contentsOf: URL(fileURLWithPath: target))
             for failed in [true, false] {
                 let result = RemoteMirror.updateMirror(root: mirror, publication: lock,
                                                        databases: RemoteTool.antigravity.databases(in:)) { staging in
-                    try? Data("broken".utf8).write(to: URL(fileURLWithPath: AntigravityParser.summariesPath(in: staging)))
+                    try? Data("broken".utf8).write(to: URL(fileURLWithPath: AntigravityParser.summariesPath(in: staging + "/antigravity-cli")))
                     return failed ? "transfer failed" : nil
                 }
                 XCTAssertNotNil(result)
@@ -258,7 +261,7 @@ extension InvariantAuditTests {
             let session = SessionInfo(tool: .claude, sessionID: "s", title: nil, project: nil, model: "m",
                                       created: 10, updated: 10)
             for count in [1, 0] {
-                let result = CollectorEngine.prepareAndCommit(database: db, sourcePaths: []) { _ in
+                let result = CollectorEngine.prepareAndCommit(database: db) { _ in
                     ([turn], [session])
                 }
                 XCTAssertTrue(result.committed)

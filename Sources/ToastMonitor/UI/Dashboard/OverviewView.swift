@@ -50,13 +50,13 @@ struct OverviewView: View {
                     .tmNumericTextTransition(value: Double(periodTokens))
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: periodTokens)
                 DashMetric(label: "Calls", value: Format.count(periodCalls))
-                DashMetric(label: actualSpendLabel,
+                DashMetric(label: "Actual Spend",
                            value: actualSpendText,
-                           warningDetail: deepseekSpendPending
-                               ? "Actual Spend leaves out DeepSeek's account billing for this period until it loads"
+                           problem: deepseekSpendPending ? RowProblem(
+                               title: "DeepSeek billing not loaded",
+                               detail: "Actual Spend leaves out DeepSeek's account billing for this period until it loads"
                                    + (deepseek.state.spendError.map { " (\($0))" } ?? "")
-                                   + ". ToastMonitor tries again on its own."
-                               : nil)
+                                   + ". ToastMonitor tries again on its own.") : nil)
                 DashMetric(label: "API Value", value: apiValue > 0 ? Format.money(apiValue) : "—")
             }
             // The breakdowns absorb the window's spare height; a long model
@@ -101,10 +101,6 @@ struct OverviewView: View {
         DashSegmented(selection: $period, options: Period.allCases,
                       title: { periodSettings.configuration.label(for: $0.slot) },
                       accessibilityName: "Date range")
-    }
-
-    private var periodTitle: String {
-        periodSettings.configuration.title(for: period.slot)
     }
 
     private var periodTokens: Int64 {
@@ -182,10 +178,6 @@ struct OverviewView: View {
                 || deepseek.stale(deepseek.state.spendUpdated, error: deepseek.state.spendError))
     }
 
-    private var actualSpendLabel: String {
-        "Actual Spend"
-    }
-
     private var statusLine: some View {
         let broken = health.sources.filter { $0.error != nil }.count
         let stale = health.sources.filter { $0.error == nil && $0.isStale }.count
@@ -222,7 +214,7 @@ struct OverviewView: View {
 
     private var heatmapWeeks: [[Int64?]] {
         let now = Date()
-        let calendar = Calendar.current
+        let calendar = Calendar.app
         let components = calendar.dateComponents([.year], from: now)
         let day = calendar.ordinality(of: .day, in: .year, for: now) ?? -1
         let key = "\(components.year ?? 0)-\(day)-\(TimeZone.current.identifier)-\(periodSettings.weekStart.rawValue)"

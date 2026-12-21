@@ -369,7 +369,7 @@ struct SessionDayGroup: Identifiable {
     /// Rows arrive newest first, so consecutive rows of one day form a group.
     /// Zero/negative timestamps belong to "Unknown Date", never 1970-01-01.
     static func groups(_ rows: [Database.SessionRow]) -> [SessionDayGroup] {
-        let calendar = Calendar.current
+        let calendar = Calendar.app
         let currentYear = calendar.component(.year, from: Date())
         var out: [SessionDayGroup] = []
         var currentDay: Date?
@@ -556,7 +556,6 @@ struct SessionDetailView: View {
                     }
                 }
                 .tmGlassButton(circle: false)
-                .help("Copy session ID: \(session.sessionID)")
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.defaultAction)
                     .tmGlassButton(circle: false)

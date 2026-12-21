@@ -4,7 +4,7 @@
 [![Swift](https://img.shields.io/badge/Swift-5.10-orange)](Package.swift)
 [![License: MIT](https://img.shields.io/github/license/Toast1zz/ToastMonitor)](LICENSE)
 
-A native macOS menu-bar monitor for AI coding usage. It reads the local logs of **Claude Code, Codex, OpenCode, Hermes, Oh My Pi, DeepSeek Harness and Antigravity**, checks your subscription quotas and prepaid balances, and keeps today's token total in the menu bar. SwiftUI and the system SQLite, no third-party dependencies.
+A native macOS menu-bar monitor for AI coding usage. It reads the local logs of **Claude Code, Codex, OpenCode, Hermes, Oh My Pi, DeepSeek Harness and Antigravity (the app and the `agy` command)**, checks your subscription quotas and prepaid balances, and keeps today's token total in the menu bar. SwiftUI and the system SQLite, no third-party dependencies.
 
 <p align="center">
   <img src="docs/images/popover.png" width="800" alt="ToastMonitor menu-bar panel in light and dark appearance: usage card with period switch, quota bars, balances and activity heatmap">
@@ -48,20 +48,20 @@ When an account cannot refresh, a small question mark appears next to it; click 
 | Tool | Read from this Mac | Remote |
 |---|---|---|
 | Claude Code | `~/.claude/projects/*/*.jsonl`, plus Claude Desktop Cowork sessions run in local agent mode | VPS feed |
-| Codex | `~/.codex/sessions/.../rollout-*.jsonl` + `state_5.sqlite` | VPS feed |
+| Codex | `~/.codex/sessions` and `archived_sessions` rollouts, compressed ones included, + `state_5.sqlite` | VPS feed |
 | OpenCode | `~/.local/share/opencode/opencode.db` | VPS feed |
 | Hermes | `~/.hermes/state.db` | VPS feed |
 | Oh My Pi | `~/.omp/agent/sessions/**/*.jsonl` | — |
 | DeepSeek Harness | `$DSH_HOME` (default `~/.dsh`) session logs and projection cache | — |
-| Antigravity | Local conversation databases | Optional SSH mirror |
+| Antigravity | Conversation databases of the app, the IDE and `agy` under `~/.gemini` | Devices over SSH |
 | OpenRouter | Cloud API (key and credit snapshots) | — |
 | DeepSeek account | Platform balance and account-wide billing, or balance only with an API key | — |
 
 Under **Settings → Sources**, choose Local or Remote separately for Claude Code, Codex, OpenCode and Hermes. Saving an empty feed URL switches all four to Local. No feed address is preconfigured.
 
-Antigravity can also pull a copy of another computer’s conversation databases over SSH. Clearing the host stops future pulls and retains the private local mirror and recorded history. Only confirm “Same Google account” for a device using this account. Confirmation applies from that moment and resets when you switch devices. After upgrading from a version with an unscoped confirmation, confirm the device again.
+**Devices** (same page) pull usage from other computers over SSH, for example a Steam Deck that runs `agy`. Only conversation databases are copied, never sign-in files. Removing a device stops future pulls and keeps the recorded history. Turn on “Same Google account” only for a device that uses this account; its usage counts toward the quota from that moment.
 
-Quota percentages and reset times come from the service. Token limits marked ≈ are estimates. A Codex weekly projection below 10% usage is especially sensitive to rounding. When a model mix cannot be priced, expand the bar to see recorded usage.
+Quota percentages and reset times come from the service. Token limits are worked out from your own usage at list prices. When a model mix cannot be priced, expand the bar to see recorded usage.
 
 **Claude usage outside this Mac.** Cowork, claude.ai chat and Claude Code on other machines leave no local transcript. ToastMonitor estimates their tokens from how far the shared Claude quota rises beyond what this Mac's own usage explains, and shows the result as the "Cowork & web" row. It is included in the headline token count, the menu bar and the Overview. Calls, cost, Analysis and Sessions count recorded usage only. It is an estimate and likely a lower bound: the quota is only sampled while the panel or dashboard is open.
 
@@ -74,7 +74,7 @@ All quotas are built in; no opencode-quota install is needed.
 - **OpenCode Go** — rolling, weekly and monthly usage from your OpenCode workspace, read with the OpenCode login `opencode auth login` saves on this Mac (never copied, never written). Nothing to paste. When that login has expired, ToastMonitor runs `opencode models --standalone` once to let OpenCode renew it; no background service is left running. Without an OpenCode login, paste the workspace ID and an OpenCode API key in `Settings → Accounts`, or use `--provision-go`.
 - **Codex** (opt-in) — off on a fresh install; an existing database keeps it on. The ChatGPT plan's usage, read with the login Codex keeps in `~/.codex/auth.json` (never copied). Turn it on under `Settings → Accounts`.
 - **Command Code** (experimental) — paste your Studio session cookie in `Settings → Accounts`; it is kept only in the Keychain. The billing endpoint is not a public API and may change.
-- **Antigravity** (on by default) — model quota pools read from the local Antigravity / Gemini app on this Mac. Turn it off under `Settings → Accounts`, or add your Google subscription under `Settings → Accounts → Subscriptions` to show its plan name.
+- **Antigravity** (on by default) — model quota pools read from Antigravity or `agy` running on this Mac. Turn it off under `Settings → Accounts`, or add your Google subscription under `Settings → Accounts → Subscriptions` to show its plan name.
 - **OpenRouter** — key and credit snapshots every 60 seconds while the panel is open, every 5 minutes otherwise. The key lives only in the Keychain.
 - **DeepSeek** — balance, plus account-wide spend for Platform logins, including other devices ([connect guide](docs/connect-deepseek.md)).
 
@@ -151,7 +151,7 @@ Development and screenshots:
 - The menu bar shows today's tokens only; cost and subscriptions live in the panel.
 - Claude usage outside this Mac is estimated from the shared quota. It counts toward the headline tokens, so the Overview total can be higher than the Analysis total, which is recorded usage only.
 - Prices are approximate official list prices.
-- Without the `zstd` CLI, DeepSeek Harness usage has no model, so its cost is 0.
+- Without the `zstd` CLI, DeepSeek Harness usage has no model, so its cost is 0, and compressed Codex sessions are not read.
 
 ## Contributing
 

@@ -76,7 +76,7 @@ final class PricingTests: XCTestCase {
         XCTAssertEqual(try cost("gpt-6-sol", cacheRead: 1_000_000, longPrompt: false), 0.20, accuracy: 0.00001)
         XCTAssertEqual(try cost("gpt-6-luna", output: 1_000_000), 0.50, accuracy: 0.00001)
         XCTAssertEqual(try cost("gpt-6.1-terra", input: 1_000_000, longPrompt: false), 1, accuracy: 0.00001)
-        XCTAssertEqual(try cost("gpt-5.6-sol", input: 1_000_000, longPrompt: false), 4, accuracy: 0.00001)
+        XCTAssertEqual(try cost("gpt-5.6-sol", input: 1_000_000, longPrompt: false), 5, accuracy: 0.00001)
         XCTAssertEqual(try cost("gpt-5.6-terra", output: 1_000_000), 12, accuracy: 0.00001)
         XCTAssertEqual(try cost("gpt-5.6-luna", cacheRead: 1_000_000, longPrompt: false), 0.02, accuracy: 0.00001)
     }
@@ -109,10 +109,10 @@ final class PricingTests: XCTestCase {
             ("gpt-6-astra", 10, 1, 12.50, 50, 20, 2, 25, 75),
             ("gpt-6-sol", 2, 0.20, 2.50, 10, 4, 0.40, 5, 15),
             ("gpt-6-luna", 0.10, 0.01, 0.125, 0.50, 0.20, 0.02, 0.25, 0.75),
-            ("gpt-5.6-sol", 4, 0.40, 5, 20, 8, 0.80, 10, 30),
+            ("gpt-5.6-sol", 5, 0.50, 6.25, 30, 10, 1, 12.50, 45),
             ("gpt-5.6-terra", 2, 0.20, 2.50, 12, 4, 0.40, 5, 18),
             ("gpt-5.6-luna", 0.20, 0.02, 0.25, 1.20, 0.40, 0.04, 0.50, 1.80),
-            ("gpt-5.6", 4, 0.40, 5, 20, 8, 0.80, 10, 30),
+            ("gpt-5.6", 5, 0.50, 6.25, 30, 10, 1, 12.50, 45),
             ("gpt-5.5", 5, 0.50, 6.25, 30, 10, 1.00, 12.50, 45),
             ("gpt-5.4", 2.50, 0.25, 1.875, 15, 5, 0.50, 3.75, 22.50)
         ]
@@ -179,10 +179,10 @@ final class PricingTests: XCTestCase {
         XCTAssertEqual(try cost("gpt-5.5-pro", input: 1_000_000, output: 1_000_000, longPrompt: false),
                        30 + 180, accuracy: 0.00001)
         // The gpt-5.6 alias routes to gpt-5.6-sol and uses the same rate.
-        XCTAssertEqual(try cost("gpt-5.6", input: 1_000_000, longPrompt: false), 4, accuracy: 0.00001)
-        XCTAssertEqual(try cost("gpt-5.6", output: 1_000_000, longPrompt: false), 20, accuracy: 0.00001)
+        XCTAssertEqual(try cost("gpt-5.6", input: 1_000_000, longPrompt: false), 5, accuracy: 0.00001)
+        XCTAssertEqual(try cost("gpt-5.6", output: 1_000_000, longPrompt: false), 30, accuracy: 0.00001)
         XCTAssertEqual(try cost("gpt-5.6", input: 300_000, output: 1_000_000),
-                       0.3 * 8 + 30, accuracy: 0.00001)
+                       0.3 * 10 + 45, accuracy: 0.00001)
         XCTAssertEqual(try cost("gpt-5.6-cyber", input: 1_000_000, output: 1_000_000),
                        12.50 + 75, accuracy: 0.00001)
         XCTAssertEqual(try cost("gpt-5.6-cyber", input: 300_000, output: 1_000_000),
@@ -195,11 +195,10 @@ final class PricingTests: XCTestCase {
     }
 
     func testDeepseekFlashMatchesFlashEntry() throws {
-        // "deepseek-v4-flash" is listed before "deepseek-v4" and must resolve
-        // (never nil); both share the same rate.
+        // "deepseek-v4-flash" must win over the shorter "deepseek-v4".
         XCTAssertEqual(try cost("deepseek-v4-flash", input: 1_000_000, output: 1_000_000,
                                 cacheRead: 1_000_000, cacheWrite: 1_000_000),
-                       0.28 + 0.42 + 0.028 + 0.28, accuracy: 0.0001)
+                       0.15 + 0.60 + 0.003 + 0.15, accuracy: 0.0001)
         XCTAssertEqual(try cost("deepseek-v4.1", input: 1_000_000), 0.28, accuracy: 0.0001)
         XCTAssertEqual(try cost("deepseek-v4", input: 1_000_000), 0.28, accuracy: 0.0001)
     }
@@ -223,7 +222,7 @@ final class PricingTests: XCTestCase {
         XCTAssertEqual(try cost("gemini-2.0-flash", output: 1_000_000), 0.4, accuracy: 0.0001)
         XCTAssertEqual(try cost("o4-mini", input: 1_000_000), 1.1, accuracy: 0.0001)
         XCTAssertNotEqual(try cost("gpt-5-mini", input: 1_000_000), try cost("gpt-5", input: 1_000_000))
-        XCTAssertNotEqual(try cost("gemini-2.5-flash", input: 1_000_000), try cost("gemini-2.5", input: 1_000_000))
+        XCTAssertNotEqual(try cost("gemini-2.5-flash", input: 1_000_000), try cost("gemini-2.5-pro", input: 1_000_000))
         XCTAssertNotEqual(try cost("o4-mini", input: 1_000_000), try cost("o4", input: 1_000_000))
     }
 
@@ -284,6 +283,52 @@ final class PricingTests: XCTestCase {
         XCTAssertEqual(Pricing.price(for: "gemini-4-neon")?.output, 15)
         XCTAssertEqual(Pricing.price(for: "gemini-4-argon-trial")?.cacheRead, 0.20)
         XCTAssertEqual(Pricing.price(for: "gemini-4-carbon")?.input, 4)
-        XCTAssertTrue(Pricing.correctedModels.contains("%gemini-4-%"))
+        XCTAssertTrue(Pricing.corrections.contains { $0.pattern == "%gemini-4-%" })
+    }
+
+    /// Official pages, 2026-12-22.
+    func testDecember2026Rates() throws {
+        let fixtures: [(String, Double, Double, Double, Double)] = [
+            ("claude-opus-5-6", 4, 20, 0.20, 5), ("claude-sonnet-5-6", 2, 10, 0.10, 2.5),
+            ("gpt-6.2-sol", 2, 10, 0.10, 2.5), ("gpt-5.6-sol", 5, 30, 0.50, 6.25),
+            ("gemini-4-helium", 1.5, 7.5, 0.075, 1.5), ("gemini-helium", 1.5, 7.5, 0.075, 1.5),
+            ("gemini-3-flash-preview", 0.5, 3, 0.05, 0.5), ("grok-4.7", 2, 6, 0.5, 2),
+            ("glm-5.4", 1.4, 4.4, 0.26, 1.4), ("minimax-m4", 0.8, 3.1, 0.05, 0.8),
+            ("deepseek-flash", 0.15, 0.6, 0.003, 0.15), ("deepseek-v4-pro", 0.66, 1.98, 0.022, 0.66)
+        ]
+        for (model, input, output, read, write) in fixtures {
+            XCTAssertEqual(try cost(model, input: 1_000_000, longPrompt: false), input, accuracy: 0.00001, model)
+            XCTAssertEqual(try cost(model, output: 1_000_000), output, accuracy: 0.00001, model)
+            XCTAssertEqual(try cost(model, cacheRead: 1_000_000, longPrompt: false), read, accuracy: 0.00001, model)
+            XCTAssertEqual(try cost(model, cacheWrite: 1_000_000, longPrompt: false), write, accuracy: 0.00001, model)
+        }
+        for spelling in ["glm-4-6", "glm_4.6", "z-ai/glm-4.6"] {
+            XCTAssertEqual(try cost(spelling, input: 1_000_000), 0.6, accuracy: 0.00001, spelling)
+        }
+        XCTAssertNil(Pricing.price(for: "gemini-9-xenon"), "an unknown model waits for its price")
+        XCTAssertEqual(try cost("grok-4.7", input: 199_999), 0.199999 * 2, accuracy: 0.00001)
+        XCTAssertEqual(try cost("grok-4.7", input: 200_000), 0.2 * 4, accuracy: 0.00001)
+    }
+
+    /// The SQL that marks stored rows must agree with `estimate` for every
+    /// model in the table, or Value drifts away from the per-row costs.
+    func testStoredLongPromptFlagMatchesTheTable() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tier-\(UUID().uuidString).db")
+        let db = Database.testInstance(path: url.path)
+        defer {
+            db.close()
+            try? FileManager.default.removeItem(at: url)
+        }
+        let models = Pricing.table.map(\.pattern) + ["Claude Haiku 5.5", "gpt-5-6-sol", "openai/gpt-6.2-sol", "grok_4.7"]
+        for (index, model) in models.enumerated() {
+            let ts = Int64(index + 1) * Database.rollupBucketSeconds
+            let expected = try XCTUnwrap(Pricing.estimate(model: model, input: 300_000, output: 1_000,
+                                                          cacheRead: 0, cacheWrite: 0))
+            XCTAssertTrue(db.insertTurns([TurnRecord(tool: .claude, sessionID: "s\(index)", project: nil,
+                                                    model: model, ts: ts, inputTokens: 300_000,
+                                                    outputTokens: 1_000, cacheRead: 0, cacheWrite: 0,
+                                                    cost: expected)]))
+            XCTAssertEqual(db.apiValue(from: ts, to: ts + 1), expected, accuracy: 1e-9, model)
+        }
     }
 }

@@ -160,7 +160,7 @@ struct PlansView: View {
                     openAccountSettings()
                 } label: {
                     TMStatusPill(
-                        text: "\(attentionCount) account\(attentionCount == 1 ? "" : "s") need attention",
+                        text: attentionCount == 1 ? "1 account needs attention" : "\(attentionCount) accounts need attention",
                         color: TMDesign.danger,
                         symbol: "exclamationmark.triangle.fill"
                     )
@@ -256,7 +256,7 @@ struct PlansView: View {
                        duration: w.windowSeconds.map(Int64.init))
         }
         let footnote: String? = windows.isEmpty && sub != nil
-            ? "Subscribed · \(Format.money(sub!.price))/\(Self.cycleSuffix(sub!.cycle))"
+            ? "Subscribed · \(Format.money(sub!.price))/\(SubscriptionMath.cycleSuffix(sub!.cycle))"
             : nil
 
         return PlanQuotaRow(
@@ -311,7 +311,7 @@ struct PlansView: View {
         let g = grokQuota.state
         let planLabel = GrokQuotaClient.plan(subscriptions: app.subscriptions, apiPlan: g.planName, now: now)
         let windows = [
-            g.usedPercent.map { makeWindow(label: "Weekly", usedPercent: $0, resetAt: g.resetAt, duration: 7 * 86400) },
+            g.usedPercent.map { makeWindow(label: "Weekly", usedPercent: $0, resetAt: g.resetAt, duration: g.windowSeconds.map(Int64.init) ?? 7 * 86400) },
         ].compactMap { $0 }
         var parts: [String] = []
         if let top = g.products.first {
@@ -523,13 +523,7 @@ struct PlansView: View {
     }
 
     private func subscriptionsCard(_ subs: [Database.Subscription]) -> some View {
-        let monthlyTotal = subs.reduce(0.0) { total, sub in
-            switch sub.cycle {
-            case "yearly": return total + sub.price / 12
-            case "weekly": return total + sub.price * 52 / 12
-            default: return total + sub.price
-            }
-        }
+        let monthlyTotal = subs.reduce(0.0) { $0 + SubscriptionMath.monthlyPrice($1) }
         return DashCard("Subscriptions", inset: DashLayout.cardPadding, trailing: {
             HStack(spacing: 8) {
                 if monthlyTotal > 0 {
@@ -560,7 +554,7 @@ struct PlansView: View {
                         Spacer(minLength: 8)
                         if let info = SubscriptionMath.cycleInfo(start: sub.startDate, end: sub.endDate, cycle: sub.cycle, now: now) {
                             ViewThatFits(in: .horizontal) {
-                                Text("renews \(Self.shortDate(info.end))")
+                                Text("\(info.renews ? "renews" : "ends") \(Self.shortDate(info.end))")
                                 Text(Self.shortDate(info.end))
                                 Color.clear.frame(width: 0, height: 0)
                             }
@@ -568,7 +562,7 @@ struct PlansView: View {
                             .foregroundStyle(TMDesign.quiet)
                             .lineLimit(1)
                         }
-                        Text("\(Format.money(sub.price))/\(Self.cycleSuffix(sub.cycle))")
+                        Text("\(Format.money(sub.price))/\(SubscriptionMath.cycleSuffix(sub.cycle))")
                             .font(TMType.semibold(TMType.body))
                             .tmMonospacedDigit()
                             .fixedSize()
@@ -607,20 +601,12 @@ struct PlansView: View {
 
     private static func shortDate(_ date: Date) -> String { dateFormatter.string(from: date) }
 
-    private static func cycleSuffix(_ cycle: String) -> String {
-        switch cycle {
-        case "yearly": return "yr"
-        case "weekly": return "wk"
-        default: return "mo"
-        }
-    }
 }
 
 // MARK: - Quota Row
 
 private struct PlanQuotaRow: View {
     @AppStorage(QuotaWindow.showsRemainingKey) private var showsRemaining = false
-    @State private var hovering = false
 
     let title: String
     let planName: String?
@@ -646,11 +632,13 @@ private struct PlanQuotaRow: View {
                 header
                 if let error {
                     let problem = RowProblem.from(service: title, error: error, accountKey: accountKey)
-                    Text(conciseErrorTitle(problem.title))
-                        .font(TMType.regular(TMType.caption))
-                        .foregroundStyle(TMDesign.danger)
-                        .lineLimit(1)
-                        .help(problem.detail)
+                    HStack(spacing: 4) {
+                        Text(conciseErrorTitle(problem.title))
+                            .font(TMType.regular(TMType.caption))
+                            .foregroundStyle(TMDesign.danger)
+                            .lineLimit(1)
+                        RowProblemButton(problem: problem)
+                    }
                 }
                 if isLoading {
                     ProgressView().controlSize(.small)
@@ -672,8 +660,6 @@ private struct PlanQuotaRow: View {
                 }
             }
         }
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
     }
 
     private func compactErrorRow(_ error: String) -> some View {
@@ -684,11 +670,13 @@ private struct PlanQuotaRow: View {
                 Text(title)
                     .font(TMType.semibold(14))
                     .lineLimit(1)
-                Label(conciseErrorTitle(problem.title), systemImage: "exclamationmark.triangle.fill")
-                    .font(TMType.regular(TMType.caption))
-                    .foregroundStyle(TMDesign.danger)
-                    .lineLimit(1)
-                    .help(problem.detail)
+                HStack(spacing: 4) {
+                    Label(conciseErrorTitle(problem.title), systemImage: "exclamationmark.triangle.fill")
+                        .font(TMType.regular(TMType.caption))
+                        .foregroundStyle(TMDesign.danger)
+                        .lineLimit(1)
+                    RowProblemButton(problem: problem)
+                }
             }
             Spacer(minLength: 8)
             Button("Open Settings…", action: openSettings)
@@ -728,16 +716,17 @@ private struct PlanQuotaRow: View {
             Spacer(minLength: 8)
             if isLoading {
                 ProgressView().controlSize(.small)
-            } else if hovering, let refresh {
-                Button(action: refresh) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12))
-                }
-                .buttonStyle(.borderless)
-                .help("Refresh \(title)")
-                .accessibilityLabel("Refresh \(title)")
             } else {
                 freshnessView
+                if let refresh {
+                    Button(action: refresh) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Refresh \(title)")
+                    .accessibilityLabel("Refresh \(title)")
+                }
             }
         }
     }
@@ -749,11 +738,6 @@ private struct PlanQuotaRow: View {
             Text("Idle")
                 .font(TMType.regular(TMType.caption))
                 .foregroundStyle(TMDesign.quiet)
-        } else if age > 120 {
-            Text("\(Format.remaining(age)) ago")
-                .font(TMType.regular(TMType.caption))
-                .tmMonospacedDigit()
-                .foregroundStyle(TMDesign.accent)
         } else {
             Text(age < 60 ? "Just now" : "\(Format.remaining(age)) ago")
                 .font(TMType.regular(TMType.caption))
@@ -772,7 +756,6 @@ private struct PlanQuotaRow: View {
 
     private func windowRow(_ window: QuotaWindow) -> some View {
         let shown = QuotaWindow.shownPercent(used: window.usedPercent, showsRemaining: showsRemaining)
-        let tint = DashUsageBar.semanticTint(usedPercent: window.usedPercent, base: color)
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
@@ -797,7 +780,7 @@ private struct PlanQuotaRow: View {
             }
             DashUsageBar(
                 fillPercent: shown,
-                tint: tint,
+                tint: color,
                 height: 5,
                 elapsed: window.barElapsed(showsRemaining: showsRemaining)
             )
@@ -809,7 +792,6 @@ private struct PlanQuotaRow: View {
 // MARK: - Balance Row
 
 private struct PlanBalanceRow: View {
-    @State private var hovering = false
 
     let title: String
     let symbol: String
@@ -846,17 +828,15 @@ private struct PlanBalanceRow: View {
                         Text(age < 60 ? "Just now" : "\(Format.remaining(age)) ago")
                             .font(TMType.regular(TMType.caption))
                             .tmMonospacedDigit()
-                            .foregroundStyle(age > 120 ? TMDesign.accent : TMDesign.quiet)
+                            .foregroundStyle(TMDesign.quiet)
                     }
-                    if hovering || error != nil {
-                        Button(action: refresh) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 12))
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Refresh \(title)")
-                        .accessibilityLabel("Refresh \(title)")
+                    Button(action: refresh) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12))
                     }
+                    .buttonStyle(.borderless)
+                    .help("Refresh \(title)")
+                    .accessibilityLabel("Refresh \(title)")
                 }
             }
 
@@ -867,7 +847,7 @@ private struct PlanBalanceRow: View {
                         .font(TMType.regular(TMType.caption))
                         .foregroundStyle(TMDesign.danger)
                         .lineLimit(1)
-                        .help(problem.detail)
+                    RowProblemButton(problem: problem)
                     Spacer(minLength: 6)
                     Button("Open Settings…", action: openSettings)
                         .tmGlassButton(circle: false)
@@ -911,7 +891,7 @@ private struct PlanBalanceRow: View {
                         }
                         DashUsageBar(
                             fillPercent: shown,
-                            tint: DashUsageBar.semanticTint(usedPercent: usedPct, base: color),
+                            tint: color,
                             height: 4
                         )
                     }
@@ -923,11 +903,13 @@ private struct PlanBalanceRow: View {
                 }
                 if let error {
                     let problem = RowProblem.from(service: title, error: error, accountKey: accountKey)
-                    Text(problem.title)
-                        .font(TMType.regular(TMType.caption))
-                        .foregroundStyle(TMDesign.danger)
-                        .lineLimit(1)
-                        .help(problem.detail)
+                    HStack(spacing: 4) {
+                        Text(problem.title)
+                            .font(TMType.regular(TMType.caption))
+                            .foregroundStyle(TMDesign.danger)
+                            .lineLimit(1)
+                        RowProblemButton(problem: problem)
+                    }
                 }
             } else if isLoading {
                 ProgressView().controlSize(.small)
@@ -937,7 +919,5 @@ private struct PlanBalanceRow: View {
                     .foregroundStyle(TMDesign.quiet)
             }
         }
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
     }
 }

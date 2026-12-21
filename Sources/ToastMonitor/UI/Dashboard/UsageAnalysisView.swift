@@ -337,19 +337,19 @@ struct UsageAnalysisView: View {
         c.year = Int(key) / 10_000
         c.month = (Int(key) / 100) % 100
         c.day = Int(key % 100)
-        return Calendar.current.date(from: c)
+        return Calendar.app.date(from: c)
     }
 
     /// The day at `index` slices from the start of the window, if in range.
     private static func dayKey(forIndex index: Int, in data: AnalysisData) -> Int64? {
         guard index >= 0, index < data.days,
-              let date = Calendar.current.date(byAdding: .day, value: index, to: data.xDomain.lowerBound)
+              let date = Calendar.app.date(byAdding: .day, value: index, to: data.xDomain.lowerBound)
         else { return nil }
         return dayKey(for: date)
     }
 
     private static func dayKey(for date: Date) -> Int64 {
-        let c = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        let c = Calendar.app.dateComponents([.year, .month, .day], from: date)
         return Int64((c.year ?? 0) * 10_000 + (c.month ?? 0) * 100 + (c.day ?? 0))
     }
 
@@ -434,7 +434,7 @@ struct UsageAnalysisView: View {
         if grouping == .byTool {
             csvRows = orderedNames.compactMap { name in
                 let tokens = tokensByName[name] ?? 0
-                guard tokens > 0 else { return nil }
+                guard tokens > 0 || (callsByName[name] ?? 0) > 0 else { return nil }
                 return AnalysisCSVRow(name: name, tokens: tokens, calls: callsByName[name] ?? 0,
                                       cost: costByName[name] ?? 0,
                                       ratio: totalTokens > 0 ? Double(tokens) / Double(totalTokens) : 0)
@@ -445,7 +445,7 @@ struct UsageAnalysisView: View {
 
         let aggregates: [AggregateRow] = orderedNames.compactMap { name in
             let tokens = tokensByName[name] ?? 0
-            guard tokens > 0 else { return nil }
+            guard tokens > 0 || (callsByName[name] ?? 0) > 0 else { return nil }
             return AggregateRow(name: name,
                                 tokens: tokens,
                                 calls: callsByName[name] ?? 0,
@@ -457,7 +457,7 @@ struct UsageAnalysisView: View {
                                     : nil)
         }
 
-        let calendar = Calendar.current
+        let calendar = Calendar.app
         let today = calendar.startOfDay(for: Date())
         let days = max(windowDays ?? range.days ?? 1, 1)
         let first = calendar.date(byAdding: .day, value: -(days - 1), to: today) ?? today
@@ -600,7 +600,7 @@ struct UsageAnalysisView: View {
                                 }
                             if let key = hoveredDay, let segments = byDay[key],
                                let date = Self.date(fromDayKey: key) {
-                                let index = Calendar.current.dateComponents(
+                                let index = Calendar.app.dateComponents(
                                     [.day], from: data.xDomain.lowerBound, to: date).day ?? 0
                                 let centerX = plot.origin.x + (CGFloat(index) + 0.5) * dayWidth
                                 let calloutWidth: CGFloat = 210
@@ -855,7 +855,7 @@ struct AnalysisCSVRow: Equatable {
             cost[m.model, default: 0] += max(m.cost, 0)
         }
         let total = tokens.values.reduce(0, +)
-        return tokens.filter { $0.value > 0 }
+        return tokens.filter { $0.value > 0 || (calls[$0.key] ?? 0) > 0 }
             .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
             .map { id, t in
                 AnalysisCSVRow(name: id, tokens: t, calls: calls[id] ?? 0, cost: cost[id] ?? 0,

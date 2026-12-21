@@ -90,12 +90,9 @@ enum DSHParser {
     /// re-walking every scan.
     ///
     /// Newer harness versions write `session.v<N>.jsonl.zstd`; migrating a
-    /// session copies its history into the new file with renumbered `seq`s.
-    /// An unversioned log, when present, stays the session's source because
-    /// its events are what earlier scans recorded; otherwise the highest
-    /// version wins.
-    /// shortcut: steps appended to a migrated session's versioned log are not
-    /// counted; that needs event identity that survives the renumbering.
+    /// session copies its history into the new file and appends there, so the
+    /// highest version is the session's source. Copied steps keep their turn
+    /// and step numbers and land on the rows earlier scans recorded.
     static func listSessionFiles() -> [String] {
         let root = sessionsRoot
         let fm = FileManager.default
@@ -136,10 +133,10 @@ enum DSHParser {
     }
 
     /// Preference among one session directory's logs, nil for other files.
-    /// The unversioned log outranks every `session.v<N>` copy.
+    /// The unversioned log is the oldest format.
     static func logRank(_ name: String) -> Int? {
         let stem = name.hasSuffix(".zstd") ? String(name.dropLast(5)) : name
-        if stem == "session.jsonl" { return Int.max }
+        if stem == "session.jsonl" { return 0 }
         guard stem.hasPrefix("session.v"), stem.hasSuffix(".jsonl"),
               let version = Int(stem.dropFirst(9).dropLast(6)), version >= 0
         else { return nil }

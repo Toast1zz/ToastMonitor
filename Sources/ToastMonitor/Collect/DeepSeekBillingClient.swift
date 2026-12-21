@@ -261,7 +261,8 @@ final class DeepSeekBillingClient: ObservableObject {
         guard !isDemo else { return }
         let current = DeepSeekBilling.Window.make(slot: selectedSlot, configuration: configuration, now: now)
         if current != window { select(selectedSlot, configuration: configuration, now: now); return }
-        guard task == nil, !state.expired else { return }
+        // A refusal can be the server's mistake, so an explicit refresh asks again.
+        guard task == nil, !state.expired || bypassBackoff else { return }
         if credential == nil {
             if keychainLocked, (bypassBackoff || force || now >= nextRefresh) {
                 nextRefresh = now.addingTimeInterval(30)
@@ -286,6 +287,7 @@ final class DeepSeekBillingClient: ObservableObject {
             self.task = nil
             self.state.loadingBalance = false
             self.state.loadingSpend = false
+            self.state.expired = false
             var failed = false
             switch balanceResult {
             case .success(let value):

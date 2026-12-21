@@ -1,8 +1,10 @@
 import Foundation
 import SQLite3
 
-/// Antigravity (standalone or inside Gemini.app) keeps one SQLite file per
-/// conversation in ~/.gemini/antigravity/conversations/<cascade-id>.db.
+/// Antigravity keeps one SQLite file per conversation in
+/// ~/.gemini/<folder>/conversations/<cascade-id>.db, where the folder depends
+/// on the program: `antigravity` for the app and Gemini.app,
+/// `antigravity-cli` for the `agy` command, `antigravity-ide` for the IDE.
 /// Each model call is a `gen_metadata` row holding a protobuf
 /// `GeneratorMetadata`; its `chatModel.usage` carries the exact token counts
 /// the provider returned. The timestamp comes from the `steps` row the call
@@ -19,16 +21,26 @@ import SQLite3
 ///
 /// `input` excludes cache reads (Gemini reports them separately here).
 enum AntigravityParser {
-    static func watermarkKey(_ cascadeID: String, instance: String = "local") -> String {
-        "antigravity_gen_v2_\(instance)_\(cascadeID)"
+    /// The app's folder comes first; `antigravity-backup` is a copy and is
+    /// left out on purpose.
+    static let folders = ["antigravity", "antigravity-cli", "antigravity-ide"]
+
+    /// A conversation opened in a second program is copied to its folder and
+    /// can grow there on its own, so each copy has its own cursor. Calls both
+    /// copies hold share a response id and are stored once.
+    static func watermarkKey(_ cascadeID: String, instance: String = "local", folder: String = folders[0]) -> String {
+        let prefix = "antigravity_gen_v2_\(instance)_"
+        return folder == folders[0] ? prefix + cascadeID : prefix + folder + "/" + cascadeID
     }
 
-    static var root: String {
-        AntigravityQuotaClient.appDataDir().path
-    }
+    /// `~/.gemini`, the parent of every data folder.
+    static var home: String { AntigravityQuotaClient.geminiHome().path }
 
-    static var conversationsDir: String { conversationsDir(in: root) }
-    static var summariesPath: String { summariesPath(in: root) }
+    /// The data folders under `home` that exist.
+    static func roots(in home: String = home) -> [String] {
+        folders.map { (home as NSString).appendingPathComponent($0) }
+            .filter { FileManager.default.fileExists(atPath: $0) }
+    }
 
     static func conversationsDir(in root: String) -> String {
         (root as NSString).appendingPathComponent("conversations")
@@ -38,8 +50,18 @@ enum AntigravityParser {
         (root as NSString).appendingPathComponent("conversation_summaries.db")
     }
 
-    /// Conversation databases under `root`, sorted by path.
-    static func conversationPaths(in root: String = root) -> [String] {
+    /// Every program's conversation databases under `home`.
+    static func conversationPaths(in home: String = home) -> [String] {
+        roots(in: home).flatMap(conversationPaths(inRoot:))
+    }
+
+    /// Every program's title index under `home`.
+    static func summaryPaths(in home: String = home) -> [String] {
+        roots(in: home).map(summariesPath(in:)).filter { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    /// Conversation databases of one data folder, sorted by path.
+    private static func conversationPaths(inRoot root: String) -> [String] {
         let dir = conversationsDir(in: root)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
         return names.filter { $0.hasSuffix(".db") }
@@ -113,17 +135,30 @@ enum AntigravityParser {
         return "\(st.size):\(st.mtime):\(st.identity)|\(wal?.size ?? -1):\(wal?.mtime ?? -1)"
     }
 
-    /// Scans this Mac's Antigravity data, or with `root` and
+    /// Scans this Mac's Antigravity data, or with `home` and
     /// `sourceInstance`, a copy pulled from another device.
-    static func scan(root: String = root, sourceInstance: String = "local",
+    static func scan(home: String = home, sourceInstance: String = "local",
                      database: any ParserStateStore = Database.shared) -> (turns: [TurnRecord], sessions: [SessionInfo]) {
+        var turns: [TurnRecord] = []
+        var sessions: [SessionInfo] = []
+        for root in roots(in: home) {
+            let out = scan(root: root, sourceInstance: sourceInstance, database: database)
+            turns += out.turns
+            sessions += out.sessions
+        }
+        return (turns, sessions)
+    }
+
+    private static func scan(root: String, sourceInstance: String,
+                             database: any ParserStateStore) -> (turns: [TurnRecord], sessions: [SessionInfo]) {
+        let folder = (root as NSString).lastPathComponent
         let summariesPath = summariesPath(in: root)
         let summariesResult = loadSummaries(path: summariesPath)
         let summaries = summariesResult ?? [:]
         if summariesResult == nil {
             database.noteSkippedSourcePath(summariesPath)
         }
-        let paths = conversationPaths(in: root)
+        let paths = conversationPaths(inRoot: root)
         let scope = database.cacheScopeID
         let summaryScope = "\(scope):\(root)"
         let currentSummarySig = fileSignature(summariesPath) ?? ""
@@ -136,22 +171,23 @@ enum AntigravityParser {
 
         for path in paths {
             let cascade = cascadeID(path)
-            let watermark = Int64(database.setting(watermarkKey(cascade, instance: sourceInstance)) ?? "") ?? -1
+            let key = watermarkKey(cascade, instance: sourceInstance, folder: folder)
+            let watermark = Int64(database.setting(key) ?? "") ?? -1
             let pathSig = fileSignature(path)
             let cacheKey = "\(scope):\(path)"
             let expectedSig = pathSig.map { "\($0)|wm=\(watermark)" }
             if let expectedSig, watermark >= 0, scanCache.pathSignature(cacheKey) == expectedSig {
                 continue
             }
-            let out = scan(path: path, summary: summaries[cascade], sourceInstance: sourceInstance,
-                           database: database)
+            let out = scan(path: path, summary: summaries[cascade], key: key,
+                           sourceInstance: sourceInstance, database: database)
             if out.failed {
                 openFailures += 1
                 database.noteSkippedSourcePath(path)
                 continue
             }
             if let pathSig {
-                let updatedWm = Int64(database.setting(watermarkKey(cascade, instance: sourceInstance)) ?? "") ?? watermark
+                let updatedWm = Int64(database.setting(key) ?? "") ?? watermark
                 let nextSig = "\(pathSig)|wm=\(updatedWm)"
                 database.onCommit {
                     scanCache.setPathSignature(cacheKey, nextSig)
@@ -168,7 +204,7 @@ enum AntigravityParser {
             for path in paths {
                 let cascade = cascadeID(path)
                 guard !updatedCascades.contains(cascade), let summary = summaries[cascade],
-                      (Int64(database.setting(watermarkKey(cascade, instance: sourceInstance)) ?? "") ?? -1) >= 0 else { continue }
+                      (Int64(database.setting(watermarkKey(cascade, instance: sourceInstance, folder: folder)) ?? "") ?? -1) >= 0 else { continue }
                 sessions.append(SessionInfo(tool: .antigravity, sessionID: cascade,
                                             title: summary.title, project: summary.project,
                                             model: nil, created: 0, updated: 0))
@@ -188,10 +224,9 @@ enum AntigravityParser {
         ((path as NSString).lastPathComponent as NSString).deletingPathExtension
     }
 
-    private static func scan(path: String, summary: Summary?, sourceInstance: String,
+    private static func scan(path: String, summary: Summary?, key: String, sourceInstance: String,
                              database: any ParserStateStore) -> (turns: [TurnRecord], session: SessionInfo?, failed: Bool) {
         let cascade = cascadeID(path)
-        let key = watermarkKey(cascade, instance: sourceInstance)
         let watermark = Int64(database.setting(key) ?? "") ?? -1
         guard let rows = readGenerations(path: path, after: watermark) else {
             return ([], nil, true)
@@ -327,7 +362,7 @@ enum AntigravityParser {
 
     /// cascade id → title and workspace folder name.
     /// Returns `nil` when the summaries database exists but cannot be opened/read.
-    static func loadSummaries(path summariesPath: String = summariesPath) -> [String: Summary]? {
+    static func loadSummaries(path summariesPath: String) -> [String: Summary]? {
         guard FileManager.default.fileExists(atPath: summariesPath) else { return [:] }
         guard let db = SQLiteReadOnly.open(summariesPath) else { return nil }
         defer { sqlite3_close(db) }

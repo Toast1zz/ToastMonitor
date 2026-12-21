@@ -6,8 +6,6 @@ import SwiftUI
 struct CollectorStatusSection: View {
     @ObservedObject private var health = SourceHealthHub.shared
     @ObservedObject private var remote = HermesRemoteClient.shared
-    /// Effective source per tool, owned by the Sources pane.
-    let remoteSources: [ToolKind: Bool]
 
     @State private var expanded = false
     @State private var testing = false
@@ -20,7 +18,6 @@ struct CollectorStatusSection: View {
         let name: String
         let symbol: String
         let color: Color
-        let mode: String
         let status: Status
         let lastScan: Int64
         let imported: String
@@ -149,7 +146,6 @@ struct CollectorStatusSection: View {
             }
             let missing = h?.missing == true
             return Row(id: tool.rawValue, name: tool.displayName, symbol: tool.symbol, color: tool.color,
-                       mode: (remoteSources[tool] ?? false) ? "Remote" : "Local",
                        status: status, lastScan: missing ? 0 : (h?.lastScan ?? 0),
                        imported: missing ? "—" : (h.map { "\($0.lastRows)" } ?? "—"),
                        failed: missing ? "—" : (h.map { "\($0.failedRows)" } ?? "—"),
@@ -172,7 +168,7 @@ struct CollectorStatusSection: View {
             remoteStatus = .idle
         }
         out.append(Row(id: "remote-feed", name: "Remote Feed", symbol: "externaldrive.badge.icloud",
-                       color: TMDesign.accent, mode: "Remote", status: remoteStatus,
+                       color: TMDesign.accent, status: remoteStatus,
                        lastScan: remoteConfigured ? st.lastSync : 0,
                        imported: remoteConfigured ? "\(st.lastRows)" : "—",
                        failed: "—", duration: "—",
@@ -239,5 +235,6 @@ struct CollectorStatusSection: View {
         OpenRouterClient.shared.refresh(force: true)
         OpenCodeGoClient.shared.refresh(force: true)
         HermesRemoteClient.shared.poll()
+        DeviceSync.shared.syncAll()
     }
 }

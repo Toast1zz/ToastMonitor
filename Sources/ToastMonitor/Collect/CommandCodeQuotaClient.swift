@@ -222,8 +222,9 @@ final class CommandCodeQuotaClient: ObservableObject {
 
 
     private func requestUsage(cookie: String, generation: UInt64) {
+        // Keep the previous values and error while refreshing; the response
+        // replaces both, so no row flashes.
         state.isLoading = true
-        state.error = nil
         let host = URL(string: "https://api.commandcode.ai")!
         let creditsURL = host.appendingPathComponent("internal/billing/credits")
         let subsURL = host.appendingPathComponent("internal/billing/subscriptions")

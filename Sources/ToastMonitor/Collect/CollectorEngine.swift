@@ -61,10 +61,9 @@ final class CollectorEngine: @unchecked Sendable {
     /// database reads are not blocked by parser IO.
     static func prepareAndCommit(
         database: Database,
-        sourcePaths: [String],
         scan: (any ParserStateStore) -> (turns: [TurnRecord], sessions: [SessionInfo])
     ) -> (committed: Bool, turns: [TurnRecord], sessions: [SessionInfo], problem: String?, skippedPaths: Set<String>, changedTurns: Int, changedSessions: Int) {
-        let staged = StagedParserStateStore(database: database, sourcePaths: sourcePaths)
+        let staged = StagedParserStateStore(database: database)
         let out = scan(staged)
         var changed = 0
         var changedSessions = 0
@@ -72,7 +71,9 @@ final class CollectorEngine: @unchecked Sendable {
             guard staged.validateForCommit() else { return false }
             let result = database.insertTurnsCounting(out.turns)
             changed = result.changed
-            return result.ok && database.upsertSessions(out.sessions, changed: &changedSessions) && staged.apply()
+            return result.ok && database.upsertSessions(out.sessions, changed: &changedSessions)
+                && (!out.turns.contains { $0.tool == .hermes } || database.addMissingHermesSessions())
+                && staged.apply()
         }
         if committed {
             staged.runPostCommitActions()
@@ -387,7 +388,6 @@ final class CollectorEngine: @unchecked Sendable {
                 }
             )
             let prepared = Self.prepareAndCommit(database: .shared,
-                                                 sourcePaths: sourcePaths,
                                                  scan: scan)
             let turnRows = prepared.changedTurns
             let sessionRows = prepared.changedSessions
@@ -466,9 +466,10 @@ final class CollectorEngine: @unchecked Sendable {
         }
 
         if !ToolKind.codex.sourceIsRemote {
-            ingest("codex", root: CodexParser.sessionsRoot, preflight: { self.fileSourcesChanged(codexFiles) },
-                   sourcePaths: codexFiles) { state in
-                CodexParser.scan(files: codexFiles, database: state)
+            let rollouts = codexFiles + CodexParser.unreadArchives()
+            ingest("codex", root: CodexParser.sessionsRoot, preflight: { self.fileSourcesChanged(rollouts) },
+                   sourcePaths: rollouts) { state in
+                CodexParser.scan(files: rollouts, database: state)
             }
         }
 
@@ -493,13 +494,13 @@ final class CollectorEngine: @unchecked Sendable {
         }
 
         let antigravityDBs = AntigravityParser.conversationPaths()
-        ingest("antigravity", root: AntigravityParser.conversationsDir, preflight: {
-                   antigravityDBs.contains { self.sourceChanged($0) }
-                       || self.sourceChanged(AntigravityParser.summariesPath)
+        let antigravitySignatures = antigravityDBs + AntigravityParser.summaryPaths()
+        ingest("antigravity", root: AntigravityParser.home, preflight: {
+                   antigravitySignatures.contains { self.sourceChanged($0) }
                },
                sourcePaths: antigravityDBs.flatMap { [$0, $0 + "-wal"] },
                scan: { AntigravityParser.scan(database: $0) },
-               signaturePaths: antigravityDBs + [AntigravityParser.summariesPath])
+               signaturePaths: antigravitySignatures)
 
         // Tools on other devices (a VPS, a Steam Deck), pulled over SSH
         // into mirrors and scanned with the local parsers.
@@ -513,7 +514,7 @@ final class CollectorEngine: @unchecked Sendable {
                    scan: { state in
                        switch tool {
                        case .antigravity:
-                           return AntigravityParser.scan(root: root, sourceInstance: device.sourceInstance,
+                           return AntigravityParser.scan(home: root, sourceInstance: device.sourceInstance,
                                                          database: state)
                        case .hermes:
                            return HermesParser.scan(paths: dbs, sourceInstance: device.sourceInstance,
@@ -548,6 +549,7 @@ final class CollectorEngine: @unchecked Sendable {
         // internally, so calling this every tick costs one setting read.
         DataMaintenance.maybeCreateRoutineBackupIfDue()
         Database.shared.backfillCosts()
+        Database.shared.optimizeIfDue()
 
         if turnCount > 0 || sessionCount > 0 {
             Database.shared.setSetting("last_scan_heartbeat", "\(Int64(Date().timeIntervalSince1970))")

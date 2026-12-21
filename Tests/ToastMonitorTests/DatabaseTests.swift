@@ -755,7 +755,7 @@ final class DatabaseTests: XCTestCase {
         XCTAssertTrue(db.insertTurns([wrong]))
         db.setSetting("backfill_costs_last", nil)
         db.backfillCosts()
-        XCTAssertEqual(db.turns(sessionTool: "codex", sessionID: "s")[0].cost, 4, accuracy: 0.0001)
+        XCTAssertEqual(db.turns(sessionTool: "codex", sessionID: "s")[0].cost, 5, accuracy: 0.0001)
     }
 
     func testStoredCostsDoNotTakeOnTheLongContextCharge() {

@@ -44,11 +44,9 @@ extension QuotaWindowTests {
     func testCodexOverlappingWindowsUseIndependentPercentagesWithoutPrices() throws {
         let short = codex(10, weekly: false)
         let week = codex(2)
-        XCTAssertEqual(short.tokenText(showsRemaining: false), "1.68M / ≈16.8M")
-        XCTAssertEqual(week.tokenText(showsRemaining: false), "1.68M / ≈84.0M")
-        XCTAssertEqual(week.tokenText(showsRemaining: true), "≈82.3M left")
-        XCTAssertEqual(short.cycle?.isRoughProjection, false)
-        XCTAssertEqual(week.cycle?.isRoughProjection, true)
+        XCTAssertEqual(short.tokenText(showsRemaining: false), "1.68M / 16.8M")
+        XCTAssertEqual(week.tokenText(showsRemaining: false), "1.68M / 84.0M")
+        XCTAssertEqual(week.tokenText(showsRemaining: true), "82.3M left")
         for window in [short, week] {
             let cycle = try XCTUnwrap(window.cycle)
             XCTAssertTrue(window.canExpand)

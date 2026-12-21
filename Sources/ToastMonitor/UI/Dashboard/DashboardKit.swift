@@ -92,7 +92,7 @@ struct DashCard<Trailing: View, Content: View>: View {
 struct DashMetric: View {
     let label: String
     let value: String
-    var warningDetail: String? = nil
+    var problem: RowProblem? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -102,12 +102,7 @@ struct DashMetric: View {
                     .foregroundStyle(TMDesign.quiet)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                if let warningDetail {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(TMDesign.warning)
-                        .help(warningDetail)
-                }
+                if let problem { RowProblemButton(problem: problem) }
             }
             Text(value)
                 .font(TMType.semibold(26))
@@ -257,15 +252,8 @@ struct DashUsageBar: View {
     let fillPercent: Double
     let tint: Color
     var height: CGFloat = 6
-    /// Optional hairline at a fixed fraction (0…1) of the bar — e.g. the
-    /// subscription price as a share of the quota it buys.
-    var marker: Double?
     /// 0…1 share of the window's time already passed; nil draws a plain gauge.
     var elapsed: Double? = nil
-
-    static func semanticTint(usedPercent: Double, base: Color) -> Color {
-        base
-    }
 
     var body: some View {
         let used = min(max(fillPercent, 0), 100) / 100
@@ -290,12 +278,6 @@ struct DashUsageBar: View {
                     Capsule()
                         .fill(tint)
                         .frame(width: fillWidth)
-                }
-                if let marker {
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.45))
-                        .frame(width: 1, height: height + 4)
-                        .offset(x: geo.size.width * CGFloat(min(max(marker, 0), 1)) - 0.5)
                 }
             }
         }
@@ -567,12 +549,12 @@ enum DashDayAxis {
         return .quarter
     }
 
-    static func unit(in domain: ClosedRange<Date>, calendar: Calendar = .current) -> Unit {
+    static func unit(in domain: ClosedRange<Date>, calendar: Calendar = .app) -> Unit {
         unit(days: calendar.dateComponents([.day], from: domain.lowerBound, to: domain.upperBound).day ?? 0)
     }
 
     /// Midday of every labeled day in the window: bars are centered there.
-    static func ticks(in domain: ClosedRange<Date>, calendar: Calendar = .current) -> [Date] {
+    static func ticks(in domain: ClosedRange<Date>, calendar: Calendar = .app) -> [Date] {
         let days = calendar.dateComponents([.day], from: domain.lowerBound, to: domain.upperBound).day ?? 0
         let unit = unit(days: days)
         return (0..<max(days, 0)).compactMap { offset -> Date? in

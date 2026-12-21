@@ -5,7 +5,7 @@ import Darwin
 /// Antigravity (Google AI Pro / Ultra) model quota, read from the language
 /// server that Antigravity — standalone or inside Gemini.app — runs on this
 /// Mac. The server writes a discovery file to
-/// ~/.gemini/antigravity/daemon/hub_<port>.json with its loopback HTTP port
+/// ~/.gemini/<data folder>/daemon/hub_<port>.json with its loopback HTTP port
 /// and a CSRF token. ToastMonitor POSTs two of its RPCs there:
 /// `RetrieveUserQuotaSummary` for the quota and `GetUserStatus` for the plan.
 ///
@@ -230,18 +230,24 @@ final class AntigravityQuotaClient: ObservableObject {
 
     // MARK: - Discovery
 
-    nonisolated static func appDataDir(env: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+    nonisolated static func geminiHome(env: [String: String] = ProcessInfo.processInfo.environment) -> URL {
         if let custom = env["GEMINI_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
             return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
-                .appendingPathComponent("antigravity")
         }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".gemini/antigravity")
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini")
     }
 
-    /// Antigravity has run on this Mac at least once.
+    /// Antigravity (app, `agy` or IDE) has run on this Mac at least once.
     nonisolated static func isInstalled() -> Bool {
-        FileManager.default.fileExists(atPath: appDataDir().path)
+        !AntigravityParser.roots().isEmpty
+    }
+
+    /// The server is Antigravity's `language_server`, or `agy`, which
+    /// Gemini.app bundles and runs under that bare name.
+    nonisolated static func isServerExecutable(path: String) -> Bool {
+        let path = path.lowercased()
+        return path.contains("antigravity") || path.contains("language_server")
+            || (path as NSString).lastPathComponent == "agy"
     }
 
     nonisolated static func isTrustedServerProcess(pid: Int32) -> Bool {
@@ -255,26 +261,25 @@ final class AntigravityQuotaClient: ObservableObject {
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
         if pathLen > 0 {
-            let path = String(cString: pathBuf).lowercased()
-            if path.contains("antigravity") || path.contains("language_server") {
-                return true
-            }
+            if isServerExecutable(path: String(cString: pathBuf)) { return true }
         }
         let comm = withUnsafeBytes(of: bsdInfo.pbi_comm) { raw -> String in
             let bytes = raw.prefix { $0 != 0 }
-            return String(decoding: bytes, as: UTF8.self).lowercased()
+            return String(decoding: bytes, as: UTF8.self)
         }
-        return comm.contains("antigravity") || comm.contains("language_server")
+        return isServerExecutable(path: comm)
     }
 
     /// The newest discovery file whose server process is still alive. A
     /// crashed server leaves its file behind, so the pid is checked.
-    nonisolated static func findHub(in dir: URL? = nil,
+    nonisolated static func findHub(in dirs: [URL]? = nil,
                                     isValidProcess: (Int32) -> Bool = isTrustedServerProcess) -> Hub? {
-        let daemonDir = dir ?? appDataDir().appendingPathComponent("daemon")
-        guard let names = try? FileManager.default.contentsOfDirectory(
-            at: daemonDir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return nil }
-        let candidates = names
+        let daemonDirs = dirs ?? AntigravityParser.roots().map {
+            URL(fileURLWithPath: $0).appendingPathComponent("daemon")
+        }
+        let candidates = daemonDirs
+            .flatMap { (try? FileManager.default.contentsOfDirectory(
+                at: $0, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] }
             .filter { $0.lastPathComponent.hasPrefix("hub_") && $0.pathExtension == "json" }
             .sorted {
                 let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast

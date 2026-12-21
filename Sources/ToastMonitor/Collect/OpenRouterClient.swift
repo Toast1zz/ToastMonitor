@@ -516,10 +516,8 @@ final class OpenRouterClient: ObservableObject {
             return
         }
         state.isLoading = true
-        state.error = nil
-        // Keep the previous values while refreshing; this generation's
-        // completion replaces the snapshot whole, so the popover never flashes
-        // Loading. A failed response still sets `error`, which the UI shows first.
+        // Keep the previous values and error while refreshing; this
+        // generation's completion replaces both, so no row flashes.
 
         let group = DispatchGroup()
         var results: [String: [String: Any]] = [:]

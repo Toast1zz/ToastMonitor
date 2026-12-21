@@ -33,8 +33,7 @@ final class CollectorEngineTests: XCTestCase {
         let continueScan = DispatchSemaphore(value: 0)
 
         DispatchQueue.global(qos: .utility).async {
-            _ = CollectorEngine.prepareAndCommit(database: self.database,
-                                                 sourcePaths: []) { _ in
+            _ = CollectorEngine.prepareAndCommit(database: self.database) { _ in
                 scanStarted.fulfill()
                 _ = continueScan.wait(timeout: .now() + 2)
                 return ([], [])
@@ -64,8 +63,7 @@ final class CollectorEngineTests: XCTestCase {
                               cacheRead: 0, cacheWrite: 0, cost: 0,
                               eventID: "collector-source-change")
 
-        let result = CollectorEngine.prepareAndCommit(database: database,
-                                                       sourcePaths: [sourcePath]) { state in
+        let result = CollectorEngine.prepareAndCommit(database: database) { state in
             let stat = FileScanner.fileStat(self.sourcePath)!
             XCTAssertTrue(state.setScanState(self.sourcePath, size: stat.size,
                                              mtime: stat.mtime, identity: stat.identity,
@@ -94,8 +92,7 @@ final class CollectorEngineTests: XCTestCase {
                               eventID: "collector-stable-source")
         let stat = FileScanner.fileStat(sourcePath)!
 
-        let result = CollectorEngine.prepareAndCommit(database: database,
-                                                       sourcePaths: [sourcePath]) { state in
+        let result = CollectorEngine.prepareAndCommit(database: database) { state in
             XCTAssertTrue(state.setScanState(self.sourcePath, size: stat.size,
                                              mtime: stat.mtime, identity: stat.identity,
                                              context: "stable"))
@@ -115,7 +112,7 @@ final class CollectorEngineTests: XCTestCase {
     func testFinalLineWithoutNewlineCommits() throws {
         let line = #"{"type":"assistant","sessionId":"s","timestamp":"2026-01-01T00:00:00Z","message":{"id":"m","model":"claude-opus-5-5","usage":{"input_tokens":3,"output_tokens":2}}}"#
         try Data(line.utf8).write(to: URL(fileURLWithPath: sourcePath))
-        let first = CollectorEngine.prepareAndCommit(database: database, sourcePaths: [sourcePath]) { state in
+        let first = CollectorEngine.prepareAndCommit(database: database) { state in
             ClaudeCodeParser.scan(knownPaths: [self.sourcePath], database: state)
         }
         XCTAssertTrue(first.committed)
@@ -124,7 +121,7 @@ final class CollectorEngineTests: XCTestCase {
         // A later append replays the file; the event id keeps it from doubling.
         let next = line.replacingOccurrences(of: #""id":"m""#, with: #""id":"m2""#)
         try Data((line + "\n" + next + "\n").utf8).write(to: URL(fileURLWithPath: sourcePath))
-        let second = CollectorEngine.prepareAndCommit(database: database, sourcePaths: [sourcePath]) { state in
+        let second = CollectorEngine.prepareAndCommit(database: database) { state in
             ClaudeCodeParser.scan(knownPaths: [self.sourcePath], database: state)
         }
         XCTAssertTrue(second.committed)
@@ -138,7 +135,7 @@ final class CollectorEngineTests: XCTestCase {
         let line = #"{"type":"assistant","sessionId":"live","timestamp":"2026-01-01T00:00:00Z","message":{"id":"m","model":"claude-opus-5-5","usage":{"input_tokens":3,"output_tokens":2}}}"#
         try Data((line + "\n").utf8).write(to: URL(fileURLWithPath: log))
         func scan() -> Bool {
-            CollectorEngine.prepareAndCommit(database: database, sourcePaths: [log]) { state in
+            CollectorEngine.prepareAndCommit(database: database) { state in
                 ClaudeCodeParser.scan(knownPaths: [log], database: state)
             }.committed
         }
@@ -171,7 +168,7 @@ final class CollectorEngineTests: XCTestCase {
         let before = real.modelAggregates(from: 0, to: .max)
         let valueBefore = real.apiValue(from: 0, to: .max)
         real.replayClaudeForCacheSplit(paths: files)
-        let result = CollectorEngine.prepareAndCommit(database: real, sourcePaths: files) { state in
+        let result = CollectorEngine.prepareAndCommit(database: real) { state in
             ClaudeCodeParser.scan(knownPaths: files, database: state)
         }
         XCTAssertTrue(result.committed)
@@ -184,7 +181,7 @@ final class CollectorEngineTests: XCTestCase {
                          old?.count ?? 0, row.count, old?.cost ?? 0, row.cost))
         }
         print(String(format: "REAL value %.2f -> %.2f", valueBefore, real.apiValue(from: 0, to: .max)))
-        let hermes = CollectorEngine.prepareAndCommit(database: real, sourcePaths: []) { HermesParser.scan(database: $0) }
+        let hermes = CollectorEngine.prepareAndCommit(database: real) { HermesParser.scan(database: $0) }
         real.setSetting("backfill_costs_last", nil)
         real.backfillCosts()
         print("REAL hermes missed input \(hermes.turns.reduce(0) { $0 + $1.inputTokens }) output \(hermes.turns.reduce(0) { $0 + $1.outputTokens }) cacheRead \(hermes.turns.reduce(0) { $0 + $1.cacheRead })")
