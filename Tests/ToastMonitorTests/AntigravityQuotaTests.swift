@@ -22,7 +22,7 @@ final class AntigravityQuotaTests: XCTestCase {
         XCTAssertEqual(s.models.map(\.name), ["Neon", "Others"])
         XCTAssertEqual(s.models[0].remaining, 60, accuracy: 0.001)
         XCTAssertEqual(s.models[0].resetAt,
-                       Int64(GrokQuotaClient.isoDate("2026-11-19T16:46:32Z")!.timeIntervalSince1970))
+                       Int64(ISODate.parse("2026-11-19T16:46:32Z")!.timeIntervalSince1970))
         XCTAssertEqual(s.models[1].remaining, 100)
     }
 
@@ -38,14 +38,6 @@ final class AntigravityQuotaTests: XCTestCase {
         XCTAssertEqual(parse(#"{"userStatus":{"planStatus":{"planInfo":{"planName":"Pro"}}}}"#)?.planName, "Pro")
         XCTAssertNil(parse(#"{"userStatus":{}}"#))
         XCTAssertNil(parse("not json"))
-    }
-
-    func testTightestPicksLowestThenEarliestReset() {
-        var state = AntigravityQuotaClient.State()
-        state.models = [.init(name: "A", remaining: 50, resetAt: 4_000_000_200),
-                        .init(name: "B", remaining: 50, resetAt: 4_000_000_100),
-                        .init(name: "C", remaining: 90, resetAt: 4_000_000_050)]
-        XCTAssertEqual(state.tightest?.name, "B")
     }
 
     func testFamilyStripsEffortSuffixOnly() {

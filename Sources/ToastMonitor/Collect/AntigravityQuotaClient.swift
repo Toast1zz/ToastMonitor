@@ -26,7 +26,7 @@ final class AntigravityQuotaClient: ObservableObject {
     nonisolated static let statusPath = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
     nonisolated static let summaryPath = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
     nonisolated static let enabledSettingKey = "antigravity_quota_enabled"
-    nonisolated static let notRunning = "Antigravity isn't running"
+    nonisolated static let notRunning = ServiceError("Antigravity isn't running")
     /// The last reading, so it survives a ToastMonitor restart while
     /// Antigravity is closed and has no server to ask.
     nonisolated static let lastReadingSettingKey = "antigravity_quota_last"
@@ -73,7 +73,7 @@ final class AntigravityQuotaClient: ObservableObject {
         var planName: String?
         var models: [ModelQuota] = []
         var lastSync: Int64 = 0
-        var error: String?
+        var error: ServiceError?
         var isLoading = false
 
         /// What the popover and card draw, as short as Claude's row: the main
@@ -109,11 +109,6 @@ final class AntigravityQuotaClient: ObservableObject {
                 return ModelQuota(name: quota.name, families: quota.families, remaining: 100, resetAt: nil,
                                   window: quota.window, windowSeconds: quota.windowSeconds)
             }
-        }
-
-        /// The tightest pool: lowest remaining, earliest reset on a tie.
-        var tightest: ModelQuota? {
-            current().min { ($0.remaining, $0.resetAt ?? .max) < ($1.remaining, $1.resetAt ?? .max) }
         }
     }
 
@@ -363,7 +358,7 @@ final class AntigravityQuotaClient: ObservableObject {
             switch statusResult {
             case .success(let data)?:
                 guard var snapshot = Self.parseUserStatus(data) else {
-                    self.state.error = "Failed to parse Antigravity status"
+                    self.state.error = ServiceError("Failed to parse Antigravity status")
                     self.backoff.failed()
                     return
                 }
@@ -375,10 +370,10 @@ final class AntigravityQuotaClient: ObservableObject {
                 // The server exited between discovery and the request.
                 self.state.error = Self.notRunning
             case .failure(let error)?:
-                self.state.error = Self.message(for: error)
+                self.state.error = Self.serviceError(for: error)
                 self.backoff.failed()
             case nil:
-                self.state.error = "Antigravity status request failed"
+                self.state.error = ServiceError("Antigravity status request failed")
                 self.backoff.failed()
             }
         }
@@ -420,13 +415,13 @@ final class AntigravityQuotaClient: ObservableObject {
         }
     }
 
-    nonisolated static func message(for error: CommandCodeQuotaClient.HTTPError) -> String {
+    nonisolated static func serviceError(for error: CommandCodeQuotaClient.HTTPError) -> ServiceError {
         switch error {
-        case .transport(let message): return message
-        case .redirect(let code): return "Redirect rejected (HTTP \(code))"
-        case .status(let code): return "Antigravity status HTTP \(code)"
-        case .parse: return "Failed to parse Antigravity status"
-        case .tooLarge: return "Antigravity status response too large"
+        case .transport(let error): return error
+        case .redirect(let code): return .redirect(code)
+        case .status(let code): return .http(code, "Antigravity status HTTP \(code)")
+        case .parse: return ServiceError("Failed to parse Antigravity status")
+        case .tooLarge: return ServiceError("Antigravity status response too large")
         }
     }
 
@@ -503,7 +498,7 @@ final class AntigravityQuotaClient: ObservableObject {
     /// `remainingFraction` (0…1) as 0…100 and `resetTime` as unix seconds.
     /// proto3 JSON omits a zero fraction, so a reset time alone means empty.
     nonisolated static func reading(_ quota: [String: Any]) -> (remaining: Double, resetAt: Int64?)? {
-        let reset = (quota["resetTime"] as? String).flatMap(GrokQuotaClient.isoDate)
+        let reset = (quota["resetTime"] as? String).flatMap(ISODate.parse)
         let fraction: Double
         if let n = quota["remainingFraction"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
            n.doubleValue.isFinite {

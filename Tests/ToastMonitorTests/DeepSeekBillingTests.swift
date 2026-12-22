@@ -2,6 +2,21 @@ import XCTest
 import SwiftUI
 @testable import ToastMonitor
 
+/// One line per client state, so a test can assert on it.
+@MainActor
+private extension DeepSeekBillingClient {
+    var spendText: String {
+        if state.kind == nil { return "Not connected" }
+        if state.kind == .apiKey { return "Platform sign-in required" }
+        if window == nil { return "Full history unavailable" }
+        if state.expired { return "Sign-in expired" }
+        if let spend = state.spend, spend.window == window { return spend.formatted }
+        if state.loadingSpend { return "Loading" }
+        if state.spendError != nil { return "Unavailable" }
+        return "Waiting to refresh"
+    }
+}
+
 final class DeepSeekBillingTests: XCTestCase {
     func testMoneySymbolFormattingForPopover() {
         XCTAssertEqual(DeepSeekBilling.Money(currency: "CNY", amount: 7.67).symbolFormatted, "¥7.67")
@@ -185,7 +200,7 @@ final class DeepSeekBillingTests: XCTestCase {
         XCTAssertEqual(window(.week, mode: .calendar).start, window(.today).start) // Monday
         XCTAssertEqual(window(.week, mode: .calendar, weekStart: .sunday).start, window(.today).start - 86_400)
         XCTAssertEqual(window(.month, mode: .calendar).end - window(.month, mode: .calendar).start, 14 * 86_400)
-        XCTAssertEqual(window().timeZoneLabel, "UTC+03:00")
+        XCTAssertEqual(window().offset, 3 * 3600)
         XCTAssertNil(DeepSeekBilling.Window.make(slot: .all, configuration: .init(), now: now, timeZone: zone))
     }
 
@@ -195,7 +210,6 @@ final class DeepSeekBillingTests: XCTestCase {
                                                timeZone: TimeZone(identifier: "America/New_York")!)!
         XCTAssertEqual(range.offset, -4 * 3600)
         XCTAssertEqual(range.end - range.start, 7 * 86_400)
-        XCTAssertEqual(range.timeZoneLabel, "UTC-04:00")
     }
 
     func testBillingRequestNeverFiltersToLocalOrSingleAPIKey() throws {

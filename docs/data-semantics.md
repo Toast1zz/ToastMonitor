@@ -6,10 +6,10 @@ Version: 2026-08-05 · Status: normative (enforced from phase B onward)
 
 | Field | Meaning | Source | Summable with |
 |---|---|---|---|
-| `actualVariableSpend` | actual cash/credit spend explicitly returned upstream | OpenRouter `usage*`, Hermes `actual_cost_usd` | same kind only |
-| `estimatedVariableCost` | estimated from the price table | `Pricing.estimate` | same kind only (needs coverage) |
-| `subscriptionFixedCost` | user-entered subscription fee | `subscriptions.price` | same kind only (state when amortized per period) |
-| `quotaValueConsumed` | plan dollar-priced quota consumed | OCG official `monthlyPct × $60` | not equal to cash spend |
+| Actual spend | actual cash/credit spend explicitly returned upstream | OpenRouter `usage*`, Hermes `actual_cost_usd` | same kind only |
+| Estimated cost | estimated from the price table | `Pricing.estimate` | same kind only (needs coverage) |
+| Subscription fee | user-entered subscription fee | `subscriptions.price` | same kind only (state when amortized per period) |
+| Quota value consumed | plan dollar-priced quota consumed | OCG official `monthlyPct × $60` | not equal to cash spend |
 | `accountBalance` | available balance | OpenRouter `/credits` | never summed with other money |
 | `purchasedCredits` / `usedCredits` | cumulative purchased/used | OpenRouter `/credits` | cross-reference only, not aggregated |
 
@@ -28,17 +28,12 @@ Version: 2026-08-05 · Status: normative (enforced from phase B onward)
 
 ## 3. Data quality
 
-Every aggregate must be able to express:
-
-```
-enum MetricQuality { case actual, estimated, partial, unknown }
-coverage = covered amount / total amount (shown when estimating)
-```
+Each turn stores a `cost_quality`: `actual` (the tool reported the price), `estimated` (from the price table) or `unknown`.
 
 Rules:
 
 - Unknown model/cost → `unknown` + `—`, never display `$0.000`.
-- Partial key failure → `partial`, never presented as fully successful.
+- Partial key failure → a "Partial fetch failed" error, never presented as fully successful.
 - Stale data (no sync for N minutes) → explicitly marked `stale`.
 
 ## 4. Time
@@ -48,11 +43,10 @@ Rules:
 - `0` means unknown and the UI shows `—`, never 1970.
 - Hermes without a time column is explicitly unknown; never query columns that do not exist.
 
-## 5. Clearing usage data
+## 5. Rebuilding usage data
 
-- **Clear All Data** removes local usage/history, including `claude_quota_samples`, cached session totals, and quota snapshots. It resets query/estimation cache markers and bumps the data version so displayed usage is recomputed.
-- Settings, user preferences, and Keychain credentials are preserved. Hermes remote `hm_d|...` cumulative baselines are also retained as historical high-water marks: a later feed poll imports only usage accumulated since the retained baseline, rather than replaying the cleared historical total as new usage. Clear therefore does not reset remote cumulative counters or their deduplication state.
-- Local Claude/Codex rebuild affects only local turns/sessions and does not reset quota samples or remote Hermes baselines.
+- The app has no "clear everything" action.
+- A local Claude/Codex rebuild (Settings › Data) reads the logs still on disk again. It affects only local turns/sessions and does not reset quota samples or remote Hermes baselines.
 
 ## 6. Event identity
 
@@ -61,4 +55,4 @@ Rules:
 - Archived or compressed Codex rollouts are read once, and only when the original log was never read. Compressed ones need the `zstd` CLI.
 - Antigravity conversations are read from the app, the IDE and `agy` folders under `~/.gemini`. Rows from a device keep its own source instance.
 - DeepSeek Harness log rows use `dsh-log:<session>:<turn>:<step>`. A later message for that step replaces the stored row.
-- Schema v7 sets `usage_recount_v7` to `pending`. The next local scan rebuilds only sessions whose source logs are still on disk. It deletes turns for those session ids (`claude:<id>:`, `codex:<id>:`, `dsh-log:<id>:`), zeroes the cursors of the files it can rescan, and leaves every other row in place. A missing log is not a reason to delete its history. Claude cursors reset for every transcript still listed, including subagent files, because a rescan keeps the greater usage. Codex and DeepSeek Harness cursors reset only when the session id is known. Source logs are never deleted. NULL event ids, cache-mode rows, remote rows, and any other prefix stay. A remote source, or DeepSeek Harness in cache mode, passes no paths and is not wiped. An empty file list still marks the recount done.
+- Schema v7 sets `usage_recount_v7` to `pending`. The next local scan reads the logs still on disk again from the start. Rows with the same event id are corrected in place, and only `legacy-derived:` rows of a session those logs reproduced are deleted. Every other row stays. A manual rebuild works the same way. A missing log is not a reason to delete its history. Claude re-reads every transcript still listed, including subagent files, because a rescan keeps the greater usage. Codex and DeepSeek Harness logs are re-read only when the session id is known. Source logs are never deleted. NULL event ids, cache-mode rows, remote rows, and any other prefix stay. A remote source, or DeepSeek Harness in cache mode, passes no paths and is left alone. An empty file list still marks the recount done.

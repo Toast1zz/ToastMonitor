@@ -56,7 +56,6 @@ General:
   --probe-vault                      Report credential presence and read latency
 
 Credentials (secret values are read from stdin):
-  --set-or-key                       Store an OpenRouter API key
   --provision-or-key                 Store an OpenRouter API key
   --clear-or-key                     Remove OpenRouter credentials
   --provision-go WORKSPACE_ID        Store OpenCode Go credentials
@@ -232,16 +231,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installCrashHandlers()
         // Headless CLI modes (used for provisioning the keychain over SSH).
         let args = CommandLine.arguments
-        if args.contains("--help") || args.contains("-h") { print(cliHelp); exit(0) }
-        if args.contains("--version") {
-            let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0 (dev)"
-            print("ToastMonitor \(version)")
-            exit(0)
-        }
         if args.contains("--probe-vault") {
             // Exercise every credential read used during a normal launch.
             // Report presence and latency only; never write key material.
-            let accounts = ["or-keys", "go-workspace-id", "go-api-key"]
+            let accounts = ["or-keys", OpenCodeGoClient.workspaceAccount, OpenCodeGoClient.apiKeyAccount,
+                            CommandCodeQuotaClient.keychainAccount, DeepSeekBillingClient.keychainAccount]
             let lines = accounts.map { account in
                 let started = CFAbsoluteTimeGetCurrent()
                 let present = KeychainStore.get(account: account) != nil
@@ -256,17 +250,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let outURL = dir.appendingPathComponent("probe.log")
             _ = writePrivateDiagnosticsFile(Data(log.utf8), to: outURL.path)
             print(log)
-            exit(0)
-        }
-        if args.contains("--set-or-key") {
-            Database.shared.open()
-            guard let key = readSecretFromStdin("OpenRouter API key (stdin):"),
-                  OpenRouterClient.shared.setKey(key) else {
-                print("key store failed (Keychain unavailable or key invalid; no plaintext fallback)")
-                exit(1)
-            }
-            OpenRouterClient.shared.flushSettings()
-            print("key stored")
             exit(0)
         }
         if args.contains("--clear-or-key") {
@@ -304,12 +287,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 print("key provision failed: empty input")
                 exit(1)
             }
-            if OpenRouterClient.shared.provisionKey(key) {
+            if OpenRouterClient.shared.setKey(key) {
                 OpenRouterClient.shared.flushSettings()
                 print("key provisioned")
                 exit(0)
             }
-            print("key provision failed: Keychain unavailable")
+            print("key provision failed: Keychain unavailable or key invalid")
             exit(1)
         }
         if let flag = args.firstIndex(of: "--provision-go") {
@@ -375,7 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 renderPeriod = args[periodFlag + 1]
             }
             let deadline = Date().addingTimeInterval(10)
-            while AppState.shared.snapshotFetchedAt == 0 && Date() < deadline {
+            while AppState.shared.fetchedAt == 0 && Date() < deadline {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             }
             if let renderPeriod {
@@ -427,7 +410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             AppState.shared.start()
             let deadline = Date().addingTimeInterval(10)
-            while AppState.shared.snapshotFetchedAt == 0 && Date() < deadline {
+            while AppState.shared.fetchedAt == 0 && Date() < deadline {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             }
             RunLoop.main.run(until: Date().addingTimeInterval(0.5))
@@ -828,7 +811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let app = AppState.shared
         // Status bar shows ONLY today's tokens (user preference); costs live
         // in the popover.
-        let text = Format.compact(app.todayTokens)
+        let text = Format.compact(app.usage(.today).tokens)
 
         // Defaults to the system UI font (SF Pro, tabular digits); a
         // user-picked font comes from the Appearance settings section.

@@ -4,7 +4,6 @@ import AppKit
 enum TMLayout {
     static let popoverWidth: CGFloat = 400
     static let popoverHorizontalPadding: CGFloat = 20
-    static let popoverContentWidth = popoverWidth - 2 * popoverHorizontalPadding
     /// Popover section cards: outer inset from the panel edge, inner padding.
     static let popoverCardInset: CGFloat = 12
     static let popoverCardPadding: CGFloat = 12
@@ -43,9 +42,8 @@ enum TMRefreshPolicy {
 
 /// Shared visual language for the menu bar surface and the dashboard.
 ///
-/// The app intentionally avoids a web-style card stack. macOS already gives us
-/// a strong window/material hierarchy, so the UI uses quiet surfaces, hairline
-/// dividers, aligned numbers and a single warm accent instead.
+/// Borderless tonal cards on the window's own material, aligned numbers and a
+/// single warm accent. DESIGN.md has the full rules.
 enum TMDesign {
     // Palette rule: one product accent, the system's warning and danger
     // colors for anomalies, and neutral grays. Tools and models use their
@@ -86,7 +84,6 @@ enum TMDesign {
             ? NSColor(white: 1, alpha: 0.8)
             : NSColor(white: 0, alpha: 0.66)
     })
-    static let radius: CGFloat = 12
 
     /// The one semantic color: anomalies/danger (quota past 80%, errors).
     /// The system red, which Apple tunes for light, dark and Increase

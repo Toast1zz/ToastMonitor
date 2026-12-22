@@ -15,8 +15,8 @@ final class DeepSeekBillingClient: ObservableObject {
         var spend: DeepSeekBilling.Spend?
         var balanceUpdated: Date?
         var spendUpdated: Date?
-        var balanceError: String?
-        var spendError: String?
+        var balanceError: ServiceError?
+        var spendError: ServiceError?
         var expired = false
         var loadingBalance = false
         var loadingSpend = false
@@ -48,7 +48,6 @@ final class DeepSeekBillingClient: ObservableObject {
     private var started = false
     private var keychainLocked = false
     private var task: Task<Void, Never>?
-    private var connectionTask: Task<Void, Never>?
     private var timer: Timer?
     private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
     private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
@@ -151,14 +150,12 @@ final class DeepSeekBillingClient: ObservableObject {
         keychainLocked = loaded.locked
         state.kind = loaded.credential?.kind
         if loaded.locked {
-            state.balanceError = "Keychain locked or access denied — unlock Keychain to refresh"
+            state.balanceError = ServiceError(.keychain, "Keychain locked or access denied — unlock Keychain to refresh")
         } else if loaded.credential == nil, Database.shared.setting(Self.configuredKey) == "1" {
-            state.balanceError = "Saved DeepSeek session unavailable. Reconnect your account."
-        } else if loaded.credential != nil {
-            if state.balanceError?.localizedCaseInsensitiveContains("keychain") == true
-                || state.balanceError?.localizedCaseInsensitiveContains("Saved DeepSeek session unavailable") == true {
-                state.balanceError = nil
-            }
+            state.balanceError = ServiceError(.notConfigured, "Saved DeepSeek session unavailable. Reconnect your account.")
+        } else if loaded.credential != nil,
+                  state.balanceError?.kind == .keychain || state.balanceError?.kind == .notConfigured {
+            state.balanceError = nil
         }
         refresh()
     }
@@ -201,7 +198,7 @@ final class DeepSeekBillingClient: ObservableObject {
         connecting = true
         connectionRevision &+= 1
         let version = connectionRevision
-        connectionTask = Task { [weak self, fetch, saveCredential] in
+        Task { [weak self, fetch, saveCredential] in
             do {
                 let data = try await fetch(DeepSeekBilling.request(credential: candidate))
                 let balance = try await Task.detached {
@@ -236,7 +233,7 @@ final class DeepSeekBillingClient: ObservableObject {
         connecting = true
         connectionError = nil
         connectionRevision &+= 1
-        connectionTask = Task { [weak self, saveCredential] in
+        Task { [weak self, saveCredential] in
             let saved = await saveCredential(nil)
             guard let self else { return }
             self.connecting = false
@@ -303,7 +300,7 @@ final class DeepSeekBillingClient: ObservableObject {
                 }
             case .failure(let error):
                 failed = true
-                self.state.balanceError = error.localizedDescription
+                self.state.balanceError = error.serviceError
                 self.state.expired = error == .expired
             }
             if let spendResult {
@@ -312,7 +309,7 @@ final class DeepSeekBillingClient: ObservableObject {
                     self.state.spend = value; self.state.spendUpdated = Date(); self.state.spendError = nil
                 case .failure(let error):
                     failed = true
-                    self.state.spendError = error.localizedDescription
+                    self.state.spendError = error.serviceError
                     self.state.expired = self.state.expired || error == .expired
                 }
             }
@@ -344,16 +341,6 @@ final class DeepSeekBillingClient: ObservableObject {
         DeepSeekBilling.failure(error).localizedDescription
     }
 
-    var spendText: String {
-        if state.kind == nil { return "Not connected" }
-        if state.kind == .apiKey { return "Platform sign-in required" }
-        if window == nil { return "Full history unavailable" }
-        if state.expired { return "Sign-in expired" }
-        if let spend = state.spend, spend.window == window { return spend.formatted }
-        if state.loadingSpend { return "Loading" }
-        if state.spendError != nil { return "Unavailable" }
-        return "Waiting to refresh"
-    }
 
     var balanceText: String {
         if state.expired { return "Sign-in expired" }
@@ -417,7 +404,7 @@ final class DeepSeekBillingClient: ObservableObject {
         }
     }
 
-    func stale(_ updated: Date?, error: String?, now: Date = Date()) -> Bool {
+    func stale(_ updated: Date?, error: ServiceError?, now: Date = Date()) -> Bool {
         updated != nil && (error != nil || now.timeIntervalSince(updated!) > 120)
     }
 }

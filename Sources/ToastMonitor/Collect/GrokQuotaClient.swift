@@ -24,8 +24,8 @@ final class GrokQuotaClient: ObservableObject {
     nonisolated static let oidcScopePrefix = "https://auth.x.ai::"
     nonisolated static let legacySessionScope = "https://accounts.x.ai/sign-in"
     nonisolated static let enabledSettingKey = "grok_quota_enabled"
-    static let notConfigured = "Grok login not found (run grok login)"
-    nonisolated static let expired = "Grok login expired — run grok once"
+    static let notConfigured = ServiceError(.notConfigured, "Grok login not found (run grok login)")
+    nonisolated static let expired = ServiceError(.grokLoginExpired, "Grok login expired — run grok once")
 
     struct ProductUsage: Equatable {
         let product: String
@@ -60,7 +60,7 @@ final class GrokQuotaClient: ObservableObject {
         var products: [ProductUsage] = []
         var prepaidBalanceUSD: Double?
         var lastSync: Int64 = 0
-        var error: String?
+        var error: ServiceError?
         var isLoading = false
     }
 
@@ -104,10 +104,10 @@ final class GrokQuotaClient: ObservableObject {
     @Published private(set) var enabled = false
     private var loadedPreference = false
 
-    /// Off until the user opts in. Enabling can run `grok` in the background
-    /// when the saved access token is expired.
     let preferenceWriter = QuotaPreferenceWriter()
 
+    /// Off until the user opts in. Enabling can run `grok` in the background
+    /// when the saved access token is expired.
     func setEnabled(_ on: Bool) {
         guard on != enabled || preferenceWriter.saving || preferenceWriter.error != nil else { return }
         if !on { applyEnabled(false) }
@@ -176,11 +176,15 @@ final class GrokQuotaClient: ObservableObject {
         return credentials.accessToken == rejectedToken
     }
 
-    private func renewalFailed(outcome: CLIRenewalOutcome?) {
-        renewalRetry.schedule(counting: outcome != .throttled) { [weak self] in
+    private func scheduleRenewal(counting: Bool) {
+        renewalRetry.schedule(counting: counting) { [weak self] in
             guard let self else { return }
             self.refresh(renewing: true, retestRejected: self.renewalRetry.shouldRetestRejectedToken)
         }
+    }
+
+    private func renewalFailed(outcome: CLIRenewalOutcome?) {
+        scheduleRenewal(counting: outcome != .throttled)
         if renewalRetry.shouldReport { state.error = Self.expired }
     }
 
@@ -191,10 +195,7 @@ final class GrokQuotaClient: ObservableObject {
         guard enabled, !isDemo else { return }
         if inFlight {
             if renewing {
-                renewalRetry.schedule(counting: false) { [weak self] in
-                    guard let self else { return }
-                    self.refresh(renewing: true, retestRejected: self.renewalRetry.shouldRetestRejectedToken)
-                }
+                scheduleRenewal(counting: false)
             }
             return
         }
@@ -214,7 +215,7 @@ final class GrokQuotaClient: ObservableObject {
             // The access token lasts about six hours; let the Grok CLI renew
             // it from the refresh token instead of asking for a new login.
             if let current = credentials, Self.needsRenewal(current, rejectedToken: effectiveRejected) {
-                outcome = GrokCLIRefresher.refresh()
+                outcome = CLICommandRenewer.grok.refresh()
                 credentials = Self.loadCredentials()
             }
             let attempted = outcome
@@ -242,10 +243,7 @@ final class GrokQuotaClient: ObservableObject {
                 guard !self.backoff.isWaiting else {
                     self.inFlight = false
                     if renewing || self.renewalRetry.failures > 0 {
-                        self.renewalRetry.schedule(counting: false) { [weak self] in
-                            guard let self else { return }
-                            self.refresh(renewing: true, retestRejected: self.renewalRetry.shouldRetestRejectedToken)
-                        }
+                        self.scheduleRenewal(counting: false)
                     }
                     return
                 }
@@ -286,7 +284,7 @@ final class GrokQuotaClient: ObservableObject {
         }
         guard let entry = oidc ?? legacy, let token = validToken(entry["key"]) else { return nil }
         return Credentials(accessToken: token,
-                           expiresAt: (entry["expires_at"] as? String).flatMap(isoDate))
+                           expiresAt: (entry["expires_at"] as? String).flatMap(ISODate.parse))
     }
 
     private nonisolated static func validToken(_ raw: Any?) -> String? {
@@ -343,7 +341,7 @@ final class GrokQuotaClient: ObservableObject {
             switch billingResult {
             case .success(let data)?:
                 guard var snapshot = Self.parseBilling(data) else {
-                    self.state.error = "Failed to parse Grok billing response"
+                    self.state.error = ServiceError("Failed to parse Grok billing response")
                     self.backoff.failed()
                     self.scheduleBackgroundRecoveryIfNeeded()
                     return
@@ -362,11 +360,11 @@ final class GrokQuotaClient: ObservableObject {
                     self.refresh(renewing: true)
                 }
             case .failure(let error)?:
-                self.state.error = Self.message(for: error)
+                self.state.error = Self.serviceError(for: error)
                 self.backoff.failed()
                 self.scheduleBackgroundRecoveryIfNeeded()
             case nil:
-                self.state.error = "Grok billing request failed"
+                self.state.error = ServiceError("Grok billing request failed")
                 self.backoff.failed()
                 self.scheduleBackgroundRecoveryIfNeeded()
             }
@@ -375,10 +373,7 @@ final class GrokQuotaClient: ObservableObject {
 
     private func scheduleBackgroundRecoveryIfNeeded() {
         guard renewalRetry.failures > 0 || rejectedToken != nil else { return }
-        renewalRetry.schedule(counting: false) { [weak self] in
-            guard let self else { return }
-            self.refresh(renewing: true, retestRejected: self.renewalRetry.shouldRetestRejectedToken)
-        }
+        scheduleRenewal(counting: false)
     }
 
     private func apply(_ snapshot: Snapshot) {
@@ -397,21 +392,14 @@ final class GrokQuotaClient: ObservableObject {
     }
 
 
-    nonisolated static func message(for error: CommandCodeQuotaClient.HTTPError) -> String {
+    nonisolated static func serviceError(for error: CommandCodeQuotaClient.HTTPError) -> ServiceError {
         switch error {
-        case .transport(let message):
-            return message
-        case .redirect(let code):
-            return "Redirect rejected (HTTP \(code))"
+        case .transport(let error): return error
+        case .redirect(let code): return .redirect(code)
         case .status(let code):
-            if code == 401 || code == 403 {
-                return expired
-            }
-            return "Grok billing API HTTP \(code)"
-        case .parse:
-            return "Failed to parse Grok billing response"
-        case .tooLarge:
-            return "Grok billing response too large"
+            return code == 401 || code == 403 ? expired : .http(code, "Grok billing API HTTP \(code)")
+        case .parse: return ServiceError("Failed to parse Grok billing response")
+        case .tooLarge: return ServiceError("Grok billing response too large")
         }
     }
 
@@ -427,11 +415,11 @@ final class GrokQuotaClient: ObservableObject {
               let config = root["config"] as? [String: Any] else { return nil }
 
         let current = config["currentPeriod"] as? [String: Any]
-        let currentEnd = (current?["end"] as? String).flatMap(isoDate)
-        let end = currentEnd ?? (config["billingPeriodEnd"] as? String).flatMap(isoDate)
+        let currentEnd = (current?["end"] as? String).flatMap(ISODate.parse)
+        let end = currentEnd ?? (config["billingPeriodEnd"] as? String).flatMap(ISODate.parse)
         // Never pair a start and end from different periods.
         let start = (currentEnd == nil ? config["billingPeriodStart"] : current?["start"])
-            .flatMap { $0 as? String }.flatMap(isoDate)
+            .flatMap { $0 as? String }.flatMap(ISODate.parse)
 
         var percent = finite(config["creditUsagePercent"])
         if percent == nil,
@@ -516,22 +504,5 @@ final class GrokQuotaClient: ObservableObject {
         guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
         let d = n.doubleValue
         return d.isFinite ? d : nil
-    }
-
-    /// ISO 8601 with or without fractional seconds; fractions longer than
-    /// milliseconds (the proxy sends microseconds) are truncated first.
-    nonisolated static func isoDate(_ raw: String) -> Date? {
-        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let dot = value.firstIndex(of: ".") {
-            let digits = value[value.index(after: dot)...].prefix(while: \.isNumber)
-            if digits.count > 3 {
-                value.replaceSubrange(value.index(after: dot)..<digits.endIndex, with: digits.prefix(3))
-            }
-        }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = formatter.date(from: value) { return d }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: value)
     }
 }

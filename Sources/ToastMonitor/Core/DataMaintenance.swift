@@ -3,13 +3,6 @@ import Darwin
 import Compression
 import SQLite3
 
-struct DataRepairReceipt: Equatable, Sendable {
-    let backupPath: String
-    let removedTurns: Int
-    let removedSessions: Int
-    let removedTokens: Int64
-}
-
 enum DataMaintenance {
     static var directory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -250,22 +243,20 @@ enum DataMaintenance {
         }
     }
 
-    static func repair() throws -> DataRepairReceipt {
+    /// Returns the path of the backup made before the rebuild.
+    static func repair() throws -> String {
         guard !ToolKind.claude.sourceIsRemote || !ToolKind.codex.sourceIsRemote else {
             throw MaintenanceError.noLocalSources
         }
         let logs = localLogs()
-        let preview = Database.shared.previewLocalRebuild(claudePaths: logs.claude, codexPaths: logs.codex)
         guard let backup = createBackup(label: "pre-rebuild") else {
             throw MaintenanceError.backupFailed
         }
         guard Database.shared.resetLocalUsage(claudePaths: logs.claude, codexPaths: logs.codex) else {
             throw MaintenanceError.resetFailed(backup)
         }
-        return DataRepairReceipt(backupPath: backup,
-                                 removedTurns: preview.turns,
-                                 removedSessions: preview.sessions,
-                                 removedTokens: preview.tokens)
+        UsageQueryService.shared.invalidateAllCaches()
+        return backup
     }
     /// Restores only a regular, non-empty managed backup. Database.restore
     /// performs the SQLite schema/integrity check before replacing live data.

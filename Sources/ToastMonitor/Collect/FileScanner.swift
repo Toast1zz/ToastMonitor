@@ -297,31 +297,8 @@ enum FileScanner {
         return String(data: data, encoding: .utf8)
     }
 
-    private final class ISOFormatterCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private let fractional: ISO8601DateFormatter
-        private let noFraction: ISO8601DateFormatter
-
-        init() {
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            self.fractional = fractional
-            let noFraction = ISO8601DateFormatter()
-            noFraction.formatOptions = [.withInternetDateTime]
-            self.noFraction = noFraction
-        }
-
-        func date(from string: String) -> Date? {
-            lock.lock()
-            defer { lock.unlock() }
-            return fractional.date(from: string) ?? noFraction.date(from: string)
-        }
-    }
-
-    private static let isoFormatters = ISOFormatterCache()
-
     static func parseISO(_ s: String) -> Int64? {
-        guard let date = isoFormatters.date(from: s) else { return nil }
+        guard let date = ISODate.parse(s) else { return nil }
         return Int64(date.timeIntervalSince1970)
     }
 

@@ -2,7 +2,7 @@ import XCTest
 @testable import ToastMonitor
 
 final class GrokQuotaTests: XCTestCase {
-    private let now = GrokQuotaClient.isoDate("2026-10-05T12:00:00Z")!
+    private let now = ISODate.parse("2026-10-05T12:00:00Z")!
 
     private func billing(_ json: String) -> GrokQuotaClient.Snapshot? {
         GrokQuotaClient.parseBilling(Data(json.utf8), now: now)
@@ -17,7 +17,7 @@ final class GrokQuotaTests: XCTestCase {
           "billingPeriodStart":"2026-09-13T00:00:00Z","billingPeriodEnd":"2026-10-13T00:00:00Z"}}
         """))
         XCTAssertEqual(s.usedPercent, 12.5)
-        XCTAssertEqual(s.resetAt, Int64(GrokQuotaClient.isoDate("2026-10-08T00:00:00Z")!.timeIntervalSince1970))
+        XCTAssertEqual(s.resetAt, Int64(ISODate.parse("2026-10-08T00:00:00Z")!.timeIntervalSince1970))
         XCTAssertEqual(s.windowSeconds, 7 * 86400)
     }
 
@@ -59,9 +59,9 @@ final class GrokQuotaTests: XCTestCase {
     }
 
     func testMicrosecondTimestamps() {
-        let d = GrokQuotaClient.isoDate("2026-08-23T18:42:45.537749+00:00")
-        XCTAssertEqual(d, GrokQuotaClient.isoDate("2026-08-23T18:42:45.537Z"))
-        XCTAssertNotNil(GrokQuotaClient.isoDate("2026-08-23T18:42:45Z"))
+        let d = ISODate.parse("2026-08-23T18:42:45.537749+00:00")
+        XCTAssertEqual(d, ISODate.parse("2026-08-23T18:42:45.537Z"))
+        XCTAssertNotNil(ISODate.parse("2026-08-23T18:42:45Z"))
     }
 
     // MARK: - Products
@@ -121,7 +121,7 @@ final class GrokQuotaTests: XCTestCase {
         """
         let c = GrokQuotaClient.parseCredentials(Data(json.utf8))
         XCTAssertEqual(c?.accessToken, "oidc")
-        XCTAssertEqual(c?.expiresAt, GrokQuotaClient.isoDate("2026-10-06T00:00:00Z"))
+        XCTAssertEqual(c?.expiresAt, ISODate.parse("2026-10-06T00:00:00Z"))
     }
 
     func testEmptyOIDCKeyDoesNotShadowLegacy() {
@@ -139,8 +139,8 @@ final class GrokQuotaTests: XCTestCase {
     }
 
     func testUnauthorizedMessagePointsToLogin() {
-        XCTAssertEqual(GrokQuotaClient.message(for: .status(401)), "Grok login expired — run grok once")
-        XCTAssertEqual(GrokQuotaClient.message(for: .status(500)), "Grok billing API HTTP 500")
+        XCTAssertEqual(GrokQuotaClient.serviceError(for: .status(401)).message, "Grok login expired — run grok once")
+        XCTAssertEqual(GrokQuotaClient.serviceError(for: .status(500)).message, "Grok billing API HTTP 500")
     }
 
     func testRecordedSubscriptionNamesThePlan() {

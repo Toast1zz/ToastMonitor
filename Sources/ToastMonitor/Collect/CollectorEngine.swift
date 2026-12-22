@@ -44,7 +44,6 @@ final class CollectorEngine: @unchecked Sendable {
     struct ScanReceipt: Sendable {
         let requestID: UUID?
         let startedAt: Date
-        let finishedAt: Date
         let turns: Int
         let sessions: Int
         let failedSources: [String]
@@ -313,8 +312,7 @@ final class CollectorEngine: @unchecked Sendable {
             }
         }
         if Database.shared.openProblem != nil {
-            let receipt = ScanReceipt(requestID: requestID, startedAt: startedAt,
-                                      finishedAt: Date(), turns: 0,
+            let receipt = ScanReceipt(requestID: requestID, startedAt: startedAt, turns: 0,
                                       sessions: 0, failedSources: ["database"])
             notifyCompletions(receipt)
             return
@@ -566,8 +564,7 @@ final class CollectorEngine: @unchecked Sendable {
             NSLog("[ToastMonitor] scan: %d turns, %d sessions, %.1fms",
                   turnCount, sessionCount, elapsed * 1000)
         }
-        let receipt = ScanReceipt(requestID: requestID, startedAt: startedAt,
-                                  finishedAt: Date(), turns: turnCount,
+        let receipt = ScanReceipt(requestID: requestID, startedAt: startedAt, turns: turnCount,
                                   sessions: sessionCount, failedSources: failedSources)
         Task { @MainActor in
             NotificationCenter.default.post(name: Self.didCollect, object: receipt)

@@ -6,7 +6,7 @@ import SwiftUI
 /// Quotas list scrolls internally only when many accounts are connected.
 struct PlansView: View {
     @EnvironmentObject var app: AppState
-    @Environment(\.dashboardActiveTab) private var activeTab
+    @Environment(\.dashboardTabs) private var tabs
     @ObservedObject private var claudeQuota = ClaudeQuotaClient.shared
     @ObservedObject private var codexQuota = CodexQuotaClient.shared
     @ObservedObject private var goClient = OpenCodeGoClient.shared
@@ -42,7 +42,7 @@ struct PlansView: View {
     private var antigravityConnected: Bool { AccountConnection.antigravity }
 
     private var isTabActive: Bool {
-        activeTab == nil || activeTab == .plans
+        tabs.map { $0.active == .plans } ?? true
     }
 
     private var quotaModeBinding: Binding<QuotaMode> {
@@ -128,11 +128,9 @@ struct PlansView: View {
             guard isTabActive else { return }
             now = tick
         }
-        .onChange(of: activeTab) { _ in
-            if isTabActive {
-                now = Date()
-                deepseek.loadSpendIfNeeded(for: .today, configuration: UsagePeriodSettings.shared.configuration)
-            }
+        .onSettled(on: .plans, in: tabs) {
+            now = Date()
+            deepseek.loadSpendIfNeeded(for: .today, configuration: UsagePeriodSettings.shared.configuration)
         }
         .onReceive(NotificationCenter.default.publisher(for: TMNotifications.dashboardVisibility)) { note in
             guard (note.object as? Bool) == true, isTabActive else { return }
@@ -458,7 +456,7 @@ struct PlansView: View {
         let hasCredits = or.creditsUsage != nil
         let todaySpend = hasCredits ? app.openRouterSpend(since: todayStart, current: or.creditsUsage) : 0
         let monthSpend = hasCredits ? app.openRouterSpend(since: monthStart, current: or.creditsUsage) : 0
-        let err = or.authInvalid ? "API key rejected (401/403)" : or.error
+        let err = or.authInvalid ? ServiceError(.rejected, "API key rejected (401/403)") : or.error
 
         return PlanBalanceRow(
             title: "OpenRouter",
@@ -491,7 +489,7 @@ struct PlansView: View {
         let unavailable = state.balance?.available == false
         let spend = deepseek.spend(for: .today, configuration: UsagePeriodSettings.shared.configuration, now: now)
         let updated = state.balanceUpdated.map { Int64($0.timeIntervalSince1970) } ?? 0
-        let err = state.expired ? "Sign-in expired" : (state.balanceError ?? state.spendError)
+        let err = state.expired ? ServiceError(.rejected, "Sign-in expired") : (state.balanceError ?? state.spendError)
 
         let balanceText: String? = shown.isEmpty ? nil : shown.map { $0.total.symbolFormatted }.joined(separator: " · ")
         var secondary: [(String, String)] = []
@@ -554,8 +552,8 @@ struct PlansView: View {
                         Spacer(minLength: 8)
                         if let info = SubscriptionMath.cycleInfo(start: sub.startDate, end: sub.endDate, cycle: sub.cycle, now: now) {
                             ViewThatFits(in: .horizontal) {
-                                Text("\(info.renews ? "renews" : "ends") \(Self.shortDate(info.end))")
-                                Text(Self.shortDate(info.end))
+                                Text("\(info.renews ? "renews" : "ends") \(Format.monthDay(info.end))")
+                                Text(Format.monthDay(info.end))
                                 Color.clear.frame(width: 0, height: 0)
                             }
                             .font(TMType.regular(TMType.caption))
@@ -592,14 +590,6 @@ struct PlansView: View {
         }
     }
 
-    private static let dateFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US")
-        f.dateFormat = "MMM d"
-        return f
-    }()
-
-    private static func shortDate(_ date: Date) -> String { dateFormatter.string(from: date) }
 
 }
 
@@ -614,7 +604,7 @@ private struct PlanQuotaRow: View {
     let color: Color
     let accountKey: String
     let isLoading: Bool
-    let error: String?
+    let error: ServiceError?
     let lastSync: Int64
     let now: Date
     let windows: [QuotaWindow]
@@ -662,7 +652,7 @@ private struct PlanQuotaRow: View {
         }
     }
 
-    private func compactErrorRow(_ error: String) -> some View {
+    private func compactErrorRow(_ error: ServiceError) -> some View {
         let problem = RowProblem.from(service: title, error: error, accountKey: accountKey)
         return HStack(alignment: .center, spacing: 10) {
             DashGlyph(symbol: symbol, color: color, size: 24)
@@ -778,7 +768,7 @@ private struct PlanQuotaRow: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
             }
-            DashUsageBar(
+            UsageBar(
                 fillPercent: shown,
                 tint: color,
                 height: 5,
@@ -798,7 +788,7 @@ private struct PlanBalanceRow: View {
     let color: Color
     let accountKey: String
     let isLoading: Bool
-    let error: String?
+    let error: ServiceError?
     let lastSync: Int64
     let now: Date
     let balanceText: String?
@@ -889,7 +879,7 @@ private struct PlanBalanceRow: View {
                                 .tmMonospacedDigit()
                                 .foregroundStyle(TMDesign.quiet)
                         }
-                        DashUsageBar(
+                        UsageBar(
                             fillPercent: shown,
                             tint: color,
                             height: 4

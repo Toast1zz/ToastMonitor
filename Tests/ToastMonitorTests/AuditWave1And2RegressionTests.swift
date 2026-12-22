@@ -29,23 +29,6 @@ final class AuditWave1And2RegressionTests: XCTestCase {
         XCTAssertTrue(HermesRemoteClient.isAllowedFeedURL(URL(string: "http://100.116.140.74/usage.json")!))
     }
 
-    func testClearAllDataRemovesLocalCursorsAndRefreshesCache() {
-        XCTAssertTrue(db.setSetting("src_claude", "remote"))
-        XCTAssertTrue(db.setSetting("opencode_row_watermark", "1790000000000"))
-        XCTAssertTrue(db.setSetting("antigravity_gen_conv1", "42"))
-        XCTAssertTrue(db.setSetting("remote_watermark_claude", "1790000000"))
-        XCTAssertTrue(db.setSetting("or_credits_epoch", "1790000000"))
-        XCTAssertTrue(db.setSetting("claude_quota_cache_v1", "{\"lastSync\":1}"))
-
-        XCTAssertTrue(db.clearAllData())
-        XCTAssertEqual(db.setting("src_claude"), "remote")
-        XCTAssertNil(db.setting("opencode_row_watermark"))
-        XCTAssertNil(db.setting("antigravity_gen_conv1"))
-        XCTAssertNil(db.setting("remote_watermark_claude"))
-        XCTAssertNil(db.setting("or_credits_epoch"))
-        XCTAssertNil(db.setting("claude_quota_cache_v1"))
-    }
-
     func testMixedKeepGreaterTurnsAndSplitUpgradesAreBackfilled() throws {
         // First run stamps pricing_correction_applied.
         db.setSetting("backfill_costs_last", nil)

@@ -64,24 +64,6 @@ final class ClaudeQuotaTests: XCTestCase {
         XCTAssertNil(usage.sevenDay)
     }
 
-    func testHasCriticalSecondaryWindowFlagsALowFiveHourWindow() {
-        var state = ClaudeQuotaClient.State()
-        state.fiveHour = .init(label: "5h", usedPercent: 88, resetAt: nil)
-        state.sevenDay = .init(label: "weekly", usedPercent: 12, resetAt: nil)
-        XCTAssertTrue(state.hasCriticalSecondaryWindow)
-    }
-
-    func testHasCriticalSecondaryWindowIsFalseWhenBothWindowsAreHealthy() {
-        var state = ClaudeQuotaClient.State()
-        state.fiveHour = .init(label: "5h", usedPercent: 12, resetAt: nil)
-        state.sevenDay = .init(label: "weekly", usedPercent: 40, resetAt: nil)
-        XCTAssertFalse(state.hasCriticalSecondaryWindow)
-    }
-
-    func testHasCriticalSecondaryWindowIsFalseWithoutAnyWindow() {
-        XCTAssertFalse(ClaudeQuotaClient.State().hasCriticalSecondaryWindow)
-    }
-
     /// Field names as returned by the live endpoint on 2026-08-25 (verified
     /// against a real account) — top-level windows, no wrapper object,
     /// microsecond-precision ISO-8601 resets, unused windows sent as null.

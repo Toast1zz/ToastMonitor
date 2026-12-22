@@ -1,8 +1,6 @@
 import SwiftUI
 
-/// Settings › Sources: where each tool's usage comes from (this Mac or the
-/// remote feed) and collector status. Quota/balance accounts and fixed
-/// subscriptions have their own Accounts pane.
+/// Settings › Accounts: quota and balance accounts, and fixed subscriptions.
 struct AccountsSettingsPane: View {
     var body: some View {
         AccountsSettingsSection()
@@ -10,6 +8,8 @@ struct AccountsSettingsPane: View {
     }
 }
 
+/// Settings › Sources: where each tool's usage comes from (this Mac or the
+/// remote feed) and collector status.
 struct SourcesSettingsPane: View {
     /// Observed so the feed status row updates when a poll completes.
     @ObservedObject private var remote = HermesRemoteClient.shared
@@ -229,15 +229,15 @@ struct SourcesSettingsPane: View {
 struct DataSettingsPane: View {
     @ObservedObject private var app = AppState.shared
     @State private var preview: Database.LocalRebuildPreview?
-    @State private var receipt: DataRepairReceipt?
+    /// The backup made by the last rebuild in this window.
+    @State private var rebuildBackup: String?
     @State private var message: String?
     @State private var isWorking = false
     @State private var confirmsRepair = false
     @State private var confirmsRestore = false
-    /// Every managed snapshot (weekly automatic + pre-rebuild + pre-clear +
-    /// manual export leftovers do NOT show here — export goes to a
-    /// user-chosen path outside the managed directory). Newest first, same
-    /// ordering DataMaintenance.pruneBackups uses to decide what survives.
+    /// Every managed snapshot, newest first, the order
+    /// DataMaintenance.pruneBackups uses to decide what survives. Manual
+    /// exports go to a path the user picks and do not show here.
     @State private var backups: [URL] = []
     @State private var pendingRestoreBackup: URL?
     @State private var routineBackupFailed = false
@@ -282,7 +282,7 @@ struct DataSettingsPane: View {
                 }
                 HStack {
                     Spacer()
-                    if receipt != nil {
+                    if rebuildBackup != nil {
                         Button("Restore Pre-Rebuild Backup…") { confirmsRestore = true }
                             .disabled(isWorking)
                     }
@@ -342,7 +342,7 @@ struct DataSettingsPane: View {
     }
 
     /// A backup is created automatically once a week (idle weeks included)
-    /// plus before any repair/clear operation; DataMaintenance.retained
+    /// plus before any rebuild or restore; DataMaintenance.retained
     /// decides which are kept, and any of them can be restored from here.
     private var backupsSection: some View {
         Section {
@@ -436,10 +436,10 @@ struct DataSettingsPane: View {
         message = nil
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let value = try DataMaintenance.repair()
+                let backup = try DataMaintenance.repair()
                 DispatchQueue.main.async {
-                    receipt = value
-                    message = "Rebuild complete. Backup: \(value.backupPath)"
+                    rebuildBackup = backup
+                    message = "Rebuild complete. Backup: \(backup)"
                     isWorking = false
                     loadBackups()
                     app.refresh()
@@ -465,12 +465,12 @@ struct DataSettingsPane: View {
     }
 
     private func restore() {
-        guard let receipt else { return }
+        guard let rebuildBackup else { return }
         isWorking = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let ok = DataMaintenance.restore(backupPath: receipt.backupPath)
+            let ok = DataMaintenance.restore(backupPath: rebuildBackup)
             DispatchQueue.main.async {
-                message = ok ? "Restored: \(receipt.backupPath)" : "Restore failed; backup retained"
+                message = ok ? "Restored: \(rebuildBackup)" : "Restore failed; backup retained"
                 isWorking = false
                 loadBackups()
                 if ok {

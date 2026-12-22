@@ -22,10 +22,6 @@ final class CodexQuotaClient: ObservableObject {
             Self.shortLabel(for: windowSeconds)
         }
 
-        var longLabel: String {
-            Self.longLabel(for: windowSeconds)
-        }
-
         static func shortLabel(for seconds: Int?) -> String {
             guard let s = seconds else { return "Limit" }
             if s >= 28 * 86400 { return "Monthly" }
@@ -33,15 +29,6 @@ final class CodexQuotaClient: ObservableObject {
             if s >= 86400 { return "\(s / 86400)d" }
             if s >= 3600 { return "\(s / 3600)h" }
             return "Limit"
-        }
-
-        static func longLabel(for seconds: Int?) -> String {
-            guard let s = seconds else { return "limit" }
-            if s >= 28 * 86400 { return "monthly" }
-            if s >= 7 * 86400 { return "weekly" }
-            if s >= 86400 { return "every \(s / 86400) days" }
-            if s >= 3600 { return "every \(s / 3600) hours" }
-            return "limit"
         }
     }
 
@@ -52,7 +39,7 @@ final class CodexQuotaClient: ObservableObject {
         var resetAt: Int64?        // primary_window reset_at (unix seconds)
         var secondary: Window?     // secondary_window (e.g. 604800 = weekly)
         var lastSync: Int64 = 0
-        var error: String?
+        var error: ServiceError?
 
         var primary: Window? {
             guard let primaryPct else { return nil }
@@ -219,7 +206,7 @@ final class CodexQuotaClient: ObservableObject {
                 guard let self, self.refreshGeneration == generation else { return }
                 guard let accessToken else {
                     self.inFlight = false
-                    self.state.error = "Codex login not found (sign in with codex to restore)"
+                    self.state.error = ServiceError("Codex login not found (sign in with codex to restore)")
                     return
                 }
                 self.requestUsage(accessToken: accessToken, generation: generation)
@@ -263,38 +250,39 @@ final class CodexQuotaClient: ObservableObject {
                 guard self.refreshGeneration == generation else { return }
                 self.inFlight = false
                 if let err {
-                    self.state.error = err.localizedDescription
+                    self.state.error = .transport(err)
                     self.backoff.failed()
                     return
                 }
                 guard let http = resp as? HTTPURLResponse else {
-                    self.state.error = "No HTTP response"
+                    self.state.error = .noResponse
                     self.backoff.failed()
                     return
                 }
                 if (300..<400).contains(http.statusCode) {
-                    self.state.error = "Redirect rejected (HTTP \(http.statusCode))"
+                    self.state.error = .redirect(http.statusCode)
                     self.backoff.failed()
                     return
                 }
                 guard http.statusCode == 200 else {
-                    self.state.error = (http.statusCode == 401 || http.statusCode == 403)
+                    let rejected = http.statusCode == 401 || http.statusCode == 403
+                    self.state.error = .http(http.statusCode, rejected
                         ? "Codex login expired — reconfigure (sign in with codex to restore)"
-                        : "usage API HTTP \(http.statusCode)"
+                        : "usage API HTTP \(http.statusCode)")
                     self.backoff.failed()
                     return
                 }
                 guard http.expectedContentLength <= 10_000_000,
                       let data, data.count <= 10_000_000,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    self.state.error = "Failed to parse usage response"
+                    self.state.error = ServiceError("Failed to parse usage response")
                     self.backoff.failed()
                     return
                 }
                 let now = Date().timeIntervalSince1970
                 switch Self.parseUsageJSON(json, now: now) {
                 case .failure(let error):
-                    self.state.error = error.message
+                    self.state.error = ServiceError(error.message)
                     self.backoff.failed()
                 case .success(let parsed):
                     self.state.planType = parsed.planType

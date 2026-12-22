@@ -5,21 +5,8 @@ import Charts
 
 /// yyyymmdd -> Date (local calendar).
 private func dayFromKey(_ key: Int64) -> Date {
-    var c = DateComponents()
-    c.year = Int(key / 10_000)
-    c.month = Int(key / 100) % 100
-    c.day = Int(key % 100)
-    return Calendar.app.date(from: c) ?? .distantPast
+    Calendar.app.date(fromDayKey: key) ?? .distantPast
 }
-
-/// "Aug 5" short date for hover readouts. Fixed en_US locale: the
-/// popover is English even when the system language is not.
-private let shortDayFormatter: DateFormatter = {
-    let f = DateFormatter()
-    f.locale = Locale(identifier: "en_US_POSIX")
-    f.dateFormat = "MMM d"
-    return f
-}()
 
 
 private struct PopoverBodyHeightKey: PreferenceKey {
@@ -31,11 +18,11 @@ private struct PopoverBodyHeightKey: PreferenceKey {
 
 /// Where the scrolled card stack sits in the viewport (0 at the top, negative
 /// as it scrolls up).
-private struct PopoverScrollOffsetKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
+/// Whether the content's bottom edge is in view. A Bool, not the offset, so
+/// scrolling only re-renders the popover when the answer changes.
+private struct PopoverScrolledToEndKey: PreferenceKey {
+    static let defaultValue = true
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = nextValue() }
 }
 
 /// Compact, single-purpose menu bar home. It answers three questions quickly:
@@ -54,23 +41,6 @@ struct PopoverHomeView: View {
         (visible, visible && !wasVisible)
     }
 
-    enum Period: String, CaseIterable, Identifiable {
-        case today = "Today"
-        case week = "7 Days"
-        case month = "30 Days"
-        case all = "All Time"
-        var id: String { rawValue }
-
-        var slot: UsagePeriodSlot {
-            switch self {
-            case .today: return .today
-            case .week: return .week
-            case .month: return .month
-            case .all: return .all
-            }
-        }
-    }
-
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var app = AppState.shared
     @ObservedObject private var orClient = OpenRouterClient.shared
@@ -83,7 +53,7 @@ struct PopoverHomeView: View {
     @ObservedObject private var deepseek: DeepSeekBillingClient
     @AppStorage(DeepSeekBilling.exchangeRateKey) private var cnyPerUSD = DeepSeekBilling.defaultCNYPerUSD
     @ObservedObject private var periodSettings = UsagePeriodSettings.shared
-    @State private var period: Period = {
+    @State private var period: UsagePeriodSlot = {
         let args = CommandLine.arguments
         guard let flag = args.firstIndex(of: "--period"), flag + 1 < args.count else {
             return .today
@@ -120,7 +90,7 @@ struct PopoverHomeView: View {
     @State private var panelVisible = false
     @ObservedObject private var panelFit = PopoverPanelFit.shared
     @State private var bodyContentHeight: CGFloat = 0
-    @State private var scrollOffset: CGFloat = 0
+    @State private var scrolledToEnd = true
     private let minuteTicker = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
     @MainActor init(deepseek: DeepSeekBillingClient? = nil) {
@@ -145,41 +115,9 @@ struct PopoverHomeView: View {
         return Date(timeIntervalSince1970: unixTime)
     }
 
-    private var totals: Database.ToolTotals {
-        switch period {
-        case .today: app.today
-        case .week: app.week
-        case .month: app.month
-        case .all: app.all
-        }
-    }
-
-    private var tokens: Int64 {
-        switch period {
-        case .today: app.todayTokens
-        case .week: app.weekTokens
-        case .month: app.monthTokens
-        case .all: app.allTokens
-        }
-    }
-
-    private var cost: UsageQueryService.CostQuality {
-        switch period {
-        case .today: app.costToday
-        case .week: app.costWeek
-        case .month: app.costMonth
-        case .all: app.costAll
-        }
-    }
-
-    private var byTool: [Database.ToolTotals] {
-        switch period {
-        case .today: app.byToolToday
-        case .week: app.byToolWeek
-        case .month: app.byToolMonth
-        case .all: app.byToolAll
-        }
-    }
+    private var usage: UsageQueryService.PeriodUsage { app.usage(period) }
+    private var tokens: Int64 { usage.tokens }
+    private var byTool: [Database.ToolTotals] { usage.byTool }
 
     private static let scrollTopID = "popover-scroll-top"
 
@@ -194,7 +132,6 @@ struct PopoverHomeView: View {
                 // period selector's glass track for those frames.
                 let overflows = panelFit.heightLimited
                     && bodyContentHeight > viewport.size.height + 1
-                let scrolledToEnd = bodyContentHeight + scrollOffset <= viewport.size.height + 1
                 let fading = overflows && !scrolledToEnd
                 ZStack(alignment: .bottom) {
                     ScrollViewReader { scroller in
@@ -240,8 +177,9 @@ struct PopoverHomeView: View {
                             .reportPopoverHeight(.body)
                             .id(Self.scrollTopID)
                             .background(GeometryReader { content in
-                                Color.clear.preference(key: PopoverScrollOffsetKey.self,
-                                                       value: content.frame(in: .named("popoverScroll")).minY)
+                                Color.clear.preference(
+                                    key: PopoverScrolledToEndKey.self,
+                                    value: content.frame(in: .named("popoverScroll")).maxY <= viewport.size.height + 1)
                             })
                         }
                         .coordinateSpace(name: "popoverScroll")
@@ -263,36 +201,34 @@ struct PopoverHomeView: View {
                     }
                 }
                 .onPreferenceChange(PopoverBodyHeightKey.self) { bodyContentHeight = $0 }
-                .onPreferenceChange(PopoverScrollOffsetKey.self) { offset in
-                    scrollOffset = offset
-                }
+                .onPreferenceChange(PopoverScrolledToEndKey.self) { scrolledToEnd = $0 }
             }
             .frame(minHeight: 0, maxHeight: .infinity)
             .layoutPriority(1)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
-            deepseek.select(period.slot, configuration: periodSettings.configuration)
+            deepseek.select(period, configuration: periodSettings.configuration)
             loadQuotaRowHidden()
             loadDetectedTools()
             reloadHeatmap()
             reloadQuotaCycles()
         }
         .onChange(of: period) { selected in
-            deepseek.select(selected.slot, configuration: periodSettings.configuration)
+            deepseek.select(selected, configuration: periodSettings.configuration)
         }
         .onChange(of: claudeQuota.state.lastSync) { _ in reloadQuotaCycles() }
         .onChange(of: codexQuota.state.lastSync) { _ in reloadQuotaCycles() }
         .onChange(of: antigravity.state.lastSync) { _ in reloadQuotaCycles() }
         .onReceive(NotificationCenter.default.publisher(for: TMNotifications.usagePeriodSettingsChanged)) { _ in
-            deepseek.select(period.slot, configuration: periodSettings.configuration)
+            deepseek.select(period, configuration: periodSettings.configuration)
         }
         .onReceive(minuteTicker) { tick in
             // Hidden panel: skip the whole tick. Becoming visible reloads at once,
             // so the data never waits for the next minute.
             guard Self.minuteTickAllowed(panelVisible: panelVisible) else { return }
             now = tick
-            deepseek.select(period.slot, configuration: periodSettings.configuration, now: tick)
+            deepseek.select(period, configuration: periodSettings.configuration, now: tick)
             reloadHeatmap()
             reloadQuotaCycles()
         }
@@ -305,15 +241,15 @@ struct PopoverHomeView: View {
             if transition.reload {
                 now = Date()
                 loadQuotaRowHidden()
-                if byTool.isEmpty && app.byToolAll.isEmpty { loadDetectedTools() }
-                deepseek.select(period.slot, configuration: periodSettings.configuration, now: now)
+                if byTool.isEmpty && app.usage(.all).byTool.isEmpty { loadDetectedTools() }
+                deepseek.select(period, configuration: periodSettings.configuration, now: now)
                 reloadHeatmap()
                 reloadQuotaCycles()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: CollectorEngine.didCollect)) { note in
             if let scan = note.object as? CollectorEngine.ScanReceipt, !scan.changed { return }
-            if byTool.isEmpty && app.byToolAll.isEmpty {
+            if byTool.isEmpty && app.usage(.all).byTool.isEmpty {
                 loadDetectedTools()
             }
             if panelVisible {
@@ -361,7 +297,7 @@ struct PopoverHomeView: View {
                         // transition, so toggling compact/full numbers animates the same way
                         // as a live token update.
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: HeroValue(tokens: tokens, full: fullTokens))
-                        .accessibilityLabel("\(periodSettings.configuration.label(for: period.slot)) token usage")
+                        .accessibilityLabel("\(periodSettings.configuration.label(for: period)) token usage")
                         .accessibilityValue(Text("\(Format.full(tokens)) tokens"))
                     Text("tokens")
                         .font(TMType.regular(13))
@@ -372,16 +308,16 @@ struct PopoverHomeView: View {
             .buttonStyle(.plain)
             HStack(spacing: 16) {
                 HeroChip(label: "Spent",
-                         value: combinedSpentText,
-                         problem: deepseekSpendPending
+                         value: spend.text,
+                         problem: spend.deepseekPending
                              ? RowProblem(title: "DeepSeek spending not included yet",
                                           detail: "Spent leaves out DeepSeek's account billing for this "
                                               + "period until it loads"
-                                              + (deepseek.state.spendError.map { " (\($0))" } ?? "")
+                                              + (deepseek.state.spendError.map { " (\($0.message))" } ?? "")
                                               + ". ToastMonitor tries again on its own.")
                              : nil)
                 HeroChip(label: "Value",
-                         value: estimatedShown > 0 ? Format.money(estimatedShown) : "—")
+                         value: usage.apiValue > 0 ? Format.money(usage.apiValue) : "—")
                 // The breakdown switch heads the share rows directly below
                 // without cutting into the share bar.
                 if showsBreakdownToggle {
@@ -392,75 +328,20 @@ struct PopoverHomeView: View {
         }
     }
 
-    /// DeepSeek account billing is part of Spent but has not landed (or is
-    /// stale) for this window — flagged on the Spent chip. `All Time` never
-    /// fetches a DeepSeek billing window, so it is never pending.
-    private var deepseekSpendPending: Bool {
-        period != .all
-            && deepseek.state.kind == .platform
-            && (includedDeepSeekSpend == nil
-                || deepseek.stale(deepseek.state.spendUpdated, error: deepseek.state.spendError, now: now))
+    private var spend: PeriodSpend {
+        PeriodSpend(slot: period, configuration: periodSettings.configuration, app: app,
+                    openRouter: orClient, deepseek: deepseek, cnyPerUSD: cnyPerUSD, now: now)
     }
 
-    private var includedDeepSeekSpend: DeepSeekBilling.Spend? {
-        deepseek.spend(for: period.slot, configuration: periodSettings.configuration, now: now)
-    }
-
-    private var combinedSpentText: String {
-        DeepSeekBilling.combinedSpend(localUSD: actualShown, coveredLocalUSD: cost.deepseekActual,
-                                      spend: includedDeepSeekSpend, cnyPerUSD: cnyPerUSD)
-    }
-
-    @ViewBuilder
+    /// The period choices replace the visible content, so this is a tabs
+    /// control. Without its own size it would take PopoverRootView's small one.
     private var periodControl: some View {
-        let selector = NativePeriodSelector(
-            selection: $period,
-            labels: Period.allCases.map { periodSettings.configuration.label(for: $0.slot) })
-        // PopoverRootView makes ordinary controls small; without its own
-        // controlSize the selector is created small and only corrects itself
-        // after a rebuild (switching periods), so its height jumped.
-        Group {
-            if #available(macOS 26.0, *) {
-                selector.environment(\.controlSize, .extraLarge)
-            } else {
-                selector.environment(\.controlSize, .large)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityLabel("Period")
-    }
-
-    /// Actual spend = non-OpenRouter billed turns + OpenRouter spend + amortized subscriptions.
-    /// Avoids double-counting OpenCode/OMP OpenRouter turns when OpenRouter account billing is connected.
-    private var actualShown: Double {
-        let orUsage = periodOrUsage
-        let nonOpenRouterActual = max(0, cost.actual - cost.openrouterActual)
-        let effectiveOpenRouter = orClient.hasKey ? max(orUsage, cost.openrouterActual) : cost.openrouterActual
-        return nonOpenRouterActual + effectiveOpenRouter + subsAmortized
-    }
-
-    /// API value = every tool's turns (Hermes included) at list prices.
-    private var estimatedShown: Double {
-        switch period {
-        case .today: return app.apiValueToday
-        case .week: return app.apiValueWeek
-        case .month: return app.apiValueMonth
-        case .all: return app.apiValueAll
-        }
-    }
-
-    private var periodOrUsage: Double {
-        // OpenRouter's usage_daily/weekly/monthly fields are UTC windows.
-        // Local billed spend uses the user's calendar period, so the actual
-        // chip takes the rise in cumulative credits_usage since that start.
-        let range = periodSettings.configuration.range(for: period.slot, now: now)
-        return app.openRouterSpend(since: range.start, current: orClient.state.creditsUsage)
-    }
-
-    private var subsAmortized: Double {
-        SubscriptionMath.amortized(slot: period.slot, configuration: periodSettings.configuration,
-                                   subscriptions: app.subscriptions, now: now)
+        SegmentedControl(selection: $period, options: UsagePeriodSlot.allCases,
+                         title: { periodSettings.configuration.label(for: $0) },
+                         accessibilityName: "Period", fillsWidth: true)
+            .primarySegmentedSize()
+            .frame(maxWidth: .infinity)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     /// Share bar plus one row per tool or per model, switched in place.
@@ -469,7 +350,7 @@ struct PopoverHomeView: View {
         let total = entries.reduce(Int64(0)) { $0 + $1.value }
         // "Never configured" means no data at all, ever. An empty current
         // period must not show Get Started at the start of every day.
-        let neverConfigured = byTool.isEmpty && app.byToolAll.isEmpty
+        let neverConfigured = byTool.isEmpty && app.usage(.all).byTool.isEmpty
         return VStack(alignment: .leading, spacing: 7) {
             if neverConfigured {
                 VStack(alignment: .leading, spacing: 8) {
@@ -506,7 +387,7 @@ struct PopoverHomeView: View {
 
     /// The switch only means something when the breakdown is on screen.
     private var showsBreakdownToggle: Bool {
-        !isSectionHidden("sources") && !(byTool.isEmpty && app.byToolAll.isEmpty)
+        !isSectionHidden("sources") && !(byTool.isEmpty && app.usage(.all).byTool.isEmpty)
     }
 
     /// One row of the share breakdown, for a tool or a model.
@@ -534,16 +415,7 @@ struct PopoverHomeView: View {
         let extras = byTool.filter { ToolKind(rawValue: $0.tool) == nil }.map { row in
             (name: row.tool, value: ToolKind.totalTokens(row), color: TMDesign.sourceColor(row.tool))
         }
-        return Self.modelShareEntries(aggs: modelAggs, extras: extras)
-    }
-
-    private var modelAggs: [Database.ModelAgg] {
-        switch period {
-        case .today: app.modelAggsToday
-        case .week: app.modelAggs
-        case .month: app.modelAggsMonth
-        case .all: app.modelAggsAll
-        }
+        return Self.modelShareEntries(aggs: usage.models, extras: extras)
     }
 
     /// Most rows a model breakdown shows before folding the rest into "Other".
@@ -555,26 +427,14 @@ struct PopoverHomeView: View {
     static func modelShareEntries(aggs: [Database.ModelAgg],
                                   extras: [(name: String, value: Int64, color: Color)] = [],
                                   limit: Int = modelRowLimit) -> [ShareEntry] {
-        var totals: [String: Int64] = [:]
-        var providersByDisplay: [String: String] = [:]
-        for row in aggs {
-            let value = ToolKind.totalTokens(tool: row.tool, input: row.input, output: row.output,
-                                             cacheRead: row.cacheRead)
-            guard value > 0 else { continue }
-            let display = ModelName.display(row.model)
-            totals[display, default: 0] += value
-            let provider = ModelProvider.name(for: row.model)
-            if providersByDisplay[display] == nil || providersByDisplay[display] == ModelProvider.other {
-                providersByDisplay[display] = provider
-            }
-        }
-        let ranked = totals.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+        let ranking = ModelRanking.rank(aggs)
+        let ranked = ranking.ranked
         // Folding a single model into "Other" would hide its name for nothing.
         let shown = ranked.count > limit + 1 ? Array(ranked.prefix(limit)) : ranked
-        let colors = TMDesign.modelColors(for: shown.map(\.key), providersByDisplayName: providersByDisplay)
+        let colors = ranking.colors()
         var entries = shown.map { item in
-            ShareEntry(id: "model|\(item.key)", name: item.key, value: item.value,
-                       color: colors[item.key] ?? TMDesign.accent)
+            ShareEntry(id: "model|\(item.name)", name: item.name, value: item.value,
+                       color: colors[item.name] ?? TMDesign.accent)
         }
         let rest = ranked.dropFirst(shown.count)
         if !rest.isEmpty {
@@ -622,10 +482,8 @@ struct PopoverHomeView: View {
 
     // MARK: - Quota (live account state, independent of the period)
 
-    /// Quota/balance is a live account snapshot — it only changes as time
-    /// passes, never with the selected period. Showing it inside the period
-    /// switcher implied it varied per dimension, so it now lives in its own
-    /// fixed section below the period content, labelled as such.
+    /// Quota and balance are live account snapshots that never change with the
+    /// selected period, so they sit in their own cards below its content.
     private var quotaSection: some View {
         sourceSection(title: "Quota", group: .quota)
     }
@@ -703,7 +561,7 @@ struct PopoverHomeView: View {
     /// Quota rows in display order. `connected == false` means the source
     /// was never set up (or deliberately left off) — such a row carries no
     /// number, only "Not configured", so it is folded into one summary line
-    /// instead of taking a full two-line row each.
+    /// instead of taking a full row each.
     private var quotaSources: [(key: String, name: String, group: SourceGroup, connected: Bool)] {
         [
             ("claude", "Claude", .quota, AccountConnection.claude),
@@ -717,9 +575,8 @@ struct PopoverHomeView: View {
         ]
     }
 
-    /// Per-row visibility (key = "go" / "codex" / "router"), mirrored from
-    /// the `hide_quota_row_<key>` setting. Mutations update this state
-    /// immediately so the row disappears on click; persistence is instant too.
+    /// Rows hidden in Settings, by `quotaSources` key, mirrored from the
+    /// `hide_quota_row_<key>` settings.
     @State private var quotaRowHidden: [String: Bool]
 
     static func quotaRowHiddenKey(_ key: String) -> String {
@@ -765,10 +622,10 @@ struct PopoverHomeView: View {
     /// Same native capsule as the period selector, so the two switches in
     /// the panel look alike instead of one in accent blue.
     private var historyPicker: some View {
-        NativeHistorySelector(selection: $historyMode)
+        SegmentedControl(selection: $historyMode, options: HistoryMode.allCases,
+                         title: \.title, symbol: \.symbol, accessibilityName: "History view")
             .environment(\.controlSize, .small)
             .fixedSize()
-            .accessibilityLabel("History view")
     }
 
     // MARK: - Hidden sections
@@ -821,7 +678,7 @@ struct PopoverHomeView: View {
         }
     }
 
-    /// Keys shown by the heatmap grid (the visible 20 weeks only).
+    /// Keys shown by the heatmap grid (the visible weeks only).
     private var visibleHeatmapKeys: [Int64] {
         activityWeeks.flatMap { $0.compactMap { $0 } }
     }
@@ -840,8 +697,7 @@ struct PopoverHomeView: View {
         var hasActivity = false
         for offset in -59...0 {
             guard let dayDate = calendar.date(byAdding: .day, value: offset, to: today) else { continue }
-            let c = calendar.dateComponents([.year, .month, .day], from: dayDate)
-            let key = Int64((c.year ?? 0) * 10_000 + (c.month ?? 0) * 100 + (c.day ?? 0))
+            let key = calendar.dayKey(for: dayDate)
             let tokens = max(0, heatmap[key] ?? 0)
             if tokens > 0 { hasActivity = true }
             series.append((key: key, tokens: tokens))
@@ -858,164 +714,55 @@ struct PopoverHomeView: View {
         trendSeries.map(\.tokens).max() ?? 0
     }
 
-    @MainActor private static var cachedActivityWeeks: [[Int64?]] = []
-    @MainActor private static var cachedActivityWeeksKey: String = ""
-
-    /// Last 24 weeks; keys match heatmapData's local yyyymmdd days.
     private var activityWeeks: [[Int64?]] {
-        let calendar = Calendar.app
-        let components = calendar.dateComponents([.year], from: now)
-        let day = calendar.ordinality(of: .day, in: .year, for: now) ?? -1
-        let key = "\(components.year ?? 0)-\(day)-\(TimeZone.current.identifier)-\(periodSettings.weekStart.rawValue)"
-        guard Self.cachedActivityWeeksKey != key else { return Self.cachedActivityWeeks }
-        Self.cachedActivityWeeks = Self.buildHeatmapWeeks(now: now, configuration: periodSettings.configuration)
-        Self.cachedActivityWeeksKey = key
-        return Self.cachedActivityWeeks
+        HeatmapWeeks.weeks(PopoverHeatmap.weekCount, now: now,
+                           configuration: periodSettings.configuration, future: nil)
     }
 
-    private static func buildHeatmapWeeks(now: Date,
-                                          configuration: UsagePeriodConfiguration) -> [[Int64?]] {
-        var weeks: [[Int64?]] = []
-        let calendar = configuration.configuredCalendar()
-        let weekStart = configuration.startOfConfiguredWeek(now, calendar: calendar)
-        let count = PopoverHeatmap.weekCount
-        for week in 0..<count {
-            var column: [Int64?] = []
-            for day in 0..<7 {
-                guard let date = calendar.date(byAdding: .day, value: week * 7 + day - (count - 1) * 7, to: weekStart) else {
-                    column.append(nil)
-                    continue
-                }
-                if date > now {
-                    column.append(nil)
-                } else {
-                    let components = calendar.dateComponents([.year, .month, .day], from: date)
-                    let key = (components.year ?? 0) * 10_000 + (components.month ?? 0) * 100 + (components.day ?? 0)
-                    column.append(Int64(key))
-                }
-            }
-            weeks.append(column)
-        }
-        return weeks
-    }
-
-    private func resetText(_ at: Int64?) -> String? {
-        guard let at, at > Int64(now.timeIntervalSince1970) else { return nil }
-        return "resets in \(Format.remaining(at - Int64(now.timeIntervalSince1970)))"
+    /// "6m ago" once a reading is over two minutes old. The number itself
+    /// stays on screen: a slightly old percentage beats the word "Stale".
+    private func ageBadge(_ lastSync: Int64) -> String? {
+        let age = Int64(now.timeIntervalSince1970) - lastSync
+        guard lastSync > 0, age > 120 else { return nil }
+        return "\(Format.remaining(age)) ago"
     }
 
     private var goStatusRow: some View {
         let state = goClient.state
-        let remaining = state.monthlyPct.map { 100 - $0 }
-        let stale = state.lastSync > 0
-            && now.timeIntervalSince1970 - TimeInterval(state.lastSync) > 120
-        var status = goClient.configured ? "Loading" : "Not configured"
-        var resetSuffix: String?
-        // Same "prefer the cached number" reasoning as Claude's row: a
-        // stale percentage is still more useful than the word "Stale", so
-        // the last known value stays on screen with a small freshness badge
-        // instead of being replaced.
-        var staleBadge: String?
-        if !goClient.configured {
-            // A locked Keychain or a cookie-era setup that now needs an API key
-            // must stay visible as a specific error instead of collapsing into
-            // the generic "Not configured" label.
-            status = AccountConnection.openCodeGoRowStatus(configured: goClient.configured, error: state.error)
-        } else if let remaining {
-            status = "\(Int(remaining))% monthly left"
-            resetSuffix = resetText(state.monthlyReset.map { state.lastSync + $0 })
-            if stale {
-                let age = now.timeIntervalSince1970 - TimeInterval(state.lastSync)
-                staleBadge = "\(Format.remaining(Int64(age))) ago"
-            }
-        } else if state.error != nil {
-            status = "Error"
-        }
-        // Go also reports a weekly window alongside the monthly one; shown
-        // as a quiet subtitle only once real data has loaded, same pattern
-        // as Claude's 5h line — a plan with unlimited/no weekly cap simply
-        // never sets weeklyPct, so this stays hidden rather than showing 0%.
+        // A locked Keychain or a cookie-era setup that now needs an API key
+        // must stay visible as a specific error instead of collapsing into
+        // the generic "Not configured" label.
+        let status = !goClient.configured
+            ? AccountConnection.openCodeGoRowStatus(configured: false, error: state.error)
+            : state.error != nil ? "Error" : "Loading"
         let windows = [
             window("5h", state.rollingPct, reset: state.rollingReset.map { state.lastSync + $0 }, duration: 5 * 3600),
             window("Weekly", state.weeklyPct, reset: state.weeklyReset.map { state.lastSync + $0 }, duration: 7 * 86400),
             window("Monthly", state.monthlyPct, reset: state.monthlyReset.map { state.lastSync + $0 }, duration: 30 * 86400),
         ].compactMap { $0 }
-        return statusRow(name: "OpenCode Go", status: status, tint: ToolKind.opencode.color,
-                         statusColor: .primary,
-                         critical: remaining.map { $0 < 20 } ?? false,
-                         resetSuffix: resetSuffix,
-                         staleBadge: staleBadge,
-                         windows: windows,
-                         problem: state.error.map { RowProblem.from(service: "OpenCode Go", error: $0, accountKey: "go") })
+        return quotaRow(name: "OpenCode Go", status: status, tint: ToolKind.opencode.color,
+                        lastSync: state.lastSync, windows: windows,
+                        problem: state.error.map { RowProblem.from(service: "OpenCode Go", error: $0, accountKey: "go") })
     }
 
     /// Claude subscription quota, from the same OAuth usage endpoint Claude
-    /// Code's own status line reads. Claude bills against two independent
-    /// windows at once (a 5h rolling one and a weekly one). The weekly one
-    /// is the number that matters day to day, so it takes the value column
-    /// — same two-line shape (status + reset) as every other Quota row, so
-    /// rows stay the same height. The 5h window goes under the name instead,
-    /// as a quiet subtitle; it still turns the row critical (★) on its own
-    /// if it's the one running low, even though it isn't the headline number.
-    ///
-    /// Claude's cadence (5min foreground-only, plus real backoff after a
-    /// 429) means it sits without a fresh answer far more often than the
-    /// other quota rows. A cached number that's a few minutes old is still
-    /// useful; the word "Stale" on its own is not — so, matching how
-    /// Command Code GOAT already handles this, the last known percentage
-    /// stays on screen instead of being replaced by a status word, and a
-    /// bare "Error" only appears once there's truly nothing cached to fall
-    /// back on. The reset countdown on the second line is unaffected by any
-    /// of this — it comes straight from the server and stays accurate
-    /// whether or not the percentage above it is fresh, so it's shown as-is
-    /// either way. Staleness gets its own small pill next to the percentage
-    /// instead — a single signal, not a second one stacked on top via a
-    /// dimmed color as well.
+    /// Code's own status line reads.
     private var claudeStatusRow: some View {
         let state = claudeQuota.state
-        let weekly = state.sevenDay
-        let remaining = weekly.map { 100 - $0.usedPercent }
-        let stale = state.lastSync > 0
-            && now.timeIntervalSince1970 - TimeInterval(state.lastSync) > 120
-        var status = state.configured ? "Loading" : "Not configured"
-        var resetSuffix: String?
-        var staleBadge: String?
-        if !claudeQuota.enabled {
-            // Opt-in, off by default (see ClaudeQuotaClient) — distinct from
+        guard claudeQuota.enabled else {
+            // Opt-in, off by default (see ClaudeQuotaClient): distinct from
             // "Not configured" so it reads as a choice, not a missing login.
-            status = "Off — enable in Settings"
-        } else if let remaining, let weekly {
-            status = "\(remaining)% weekly left"
-            resetSuffix = resetText(weekly.resetAt)
-            if stale {
-                let age = now.timeIntervalSince1970 - TimeInterval(state.lastSync)
-                staleBadge = "\(Format.remaining(Int64(age))) ago"
-            }
-        } else if state.error != nil {
-            status = "Error"
+            return quotaRow(name: claudeRowName, status: "Off — enable in Settings", tint: ToolKind.claude.color,
+                            lastSync: 0, windows: [], problem: nil)
         }
-        // The star has to sit on whichever number is actually low — the
-        // weekly line if that's the tight one, the 5h/Opus subtitle if
-        // that's the one about to run out, never just the primary line by
-        // default regardless of which window earned it.
-        return statusRow(name: claudeRowName, status: status, tint: ToolKind.claude.color,
-                         statusColor: .primary,
-                         critical: claudeQuota.enabled && (remaining.map { $0 < 20 } ?? false),
-                         resetSuffix: resetSuffix,
-                         subtitle: claudeQuota.enabled ? claudeSubtitle(state) : nil,
-                         subtitleCritical: claudeQuota.enabled && state.hasCriticalSecondaryWindow,
-                         staleBadge: staleBadge,
-                         windows: claudeQuota.enabled ? claudeWindows(state) : [],
-                         problem: claudeQuota.enabled
-                             ? state.error.map { RowProblem.from(service: claudeRowName, error: $0, accountKey: "claude") } : nil)
+        let status = state.error != nil ? "Error" : state.configured ? "Loading" : "Not configured"
+        return quotaRow(name: claudeRowName, status: status, tint: ToolKind.claude.color,
+                        lastSync: state.lastSync, windows: claudeWindows(state),
+                        problem: state.error.map { RowProblem.from(service: claudeRowName, error: $0, accountKey: "claude") })
     }
 
-    /// The 5h window (and, rarely, a weekly-Opus one) rendered as a compact
-    /// caption under the name — "84% 5h left", joined with " · " if both are
-    /// present. Shown whenever cached data exists, even mid-error or while
-    /// stale — same "prefer the cached number" reasoning as the row above.
     /// Claude bills against 5h and weekly windows at once (plus, on some
-    /// plans, a weekly Opus one) — each gets its own usage bar.
+    /// plans, a weekly Opus one); each gets its own usage bar.
     private func claudeWindows(_ state: ClaudeQuotaClient.State) -> [QuotaWindow] {
         [
             state.fiveHour.flatMap { window("5h", Double($0.usedPercent), reset: $0.resetAt, duration: 5 * 3600, id: "claude:5h") },
@@ -1043,16 +790,6 @@ struct PopoverHomeView: View {
                            })
     }
 
-    private var codexWindowShortLabel: String {
-        CodexQuotaClient.Window.shortLabel(for: codexQuota.state.windowSeconds)
-    }
-
-    private func claudeSubtitle(_ state: ClaudeQuotaClient.State) -> String? {
-        let windows = [state.fiveHour, state.sevenDayOpus].compactMap { $0 }
-        guard !windows.isEmpty else { return nil }
-        return windows.map { "\(100 - $0.usedPercent)% \($0.label) left" }.joined(separator: " · ")
-    }
-
     /// "Claude Max" / "Claude Pro" when the plan is known, plain "Claude"
     /// otherwise — the credentials blob does not always carry a plan.
     private var claudeRowName: String {
@@ -1060,11 +797,6 @@ struct PopoverHomeView: View {
         if plan.contains("max") { return "Claude Max" }
         if plan.contains("pro") { return "Claude Pro" }
         return "Claude"
-    }
-
-    /// Window label derives from limit_window_seconds: 18000 = 5h, 604800 = weekly.
-    private var windowLabel: String {
-        CodexQuotaClient.Window.longLabel(for: codexQuota.state.windowSeconds)
     }
 
     private func codexWindows(_ state: CodexQuotaClient.State) -> [QuotaWindow] {
@@ -1078,148 +810,76 @@ struct PopoverHomeView: View {
 
     private var codexStatusRow: some View {
         let state = codexQuota.state
-        let remaining = state.primaryPct.map { 100 - Double($0) }
         // The plan picker stores "openai" for the ChatGPT/Codex subscription;
         // filter out expired subscriptions and prefer the newest active one.
         let sub = SubscriptionMath.activeCodexSubscription(in: app.subscriptions, now: now)
-        let stale = state.lastSync > 0
-            && now.timeIntervalSince1970 - TimeInterval(state.lastSync) > 120
-        // Keep the last result while refreshing; Loading only before the first sync.
-        var status = sub == nil
-                    ? (codexQuota.enabled ? "Not configured" : "Off")
-                    : (codexQuota.enabled && state.lastSync <= 0 ? "Loading" : "Idle")
-        var resetSuffix: String?
-        var staleBadge: String?
-        if let remaining {
-            status = "\(Int(remaining))% of \(windowLabel) left"
-            resetSuffix = resetText(state.resetAt)
-            if stale {
-                let age = now.timeIntervalSince1970 - TimeInterval(state.lastSync)
-                staleBadge = "\(Format.remaining(Int64(age))) ago"
-            }
-        } else if state.error != nil {
+        let status: String
+        if state.error != nil {
             status = "Error"
         } else if let sub {
             status = "Subscribed · \(Format.money(sub.price))/\(SubscriptionMath.cycleSuffix(sub.cycle))"
+        } else {
+            status = codexQuota.enabled ? "Not configured" : "Off"
         }
-        let subtitle = state.secondary.map { "\(100 - $0.usedPercent)% \($0.shortLabel.lowercased()) left" }
-        let subtitleCritical = state.secondary.map { 100 - $0.usedPercent < 20 } ?? false
         let name = CodexPlanName.resolve(custom: codexCustomName, apiPlan: state.planType,
                                          subscription: sub)
-        return statusRow(name: name, status: status, tint: TMDesign.openAI,
-                         statusColor: .primary,
-                         critical: remaining.map { $0 < 20 } ?? false,
-                         resetSuffix: resetSuffix,
-                         subtitle: subtitle,
-                         subtitleCritical: subtitleCritical,
-                         staleBadge: staleBadge,
-                         windows: codexWindows(state),
-                         problem: state.error.map { RowProblem.from(service: name, error: $0, accountKey: "codex") })
+        return quotaRow(name: name, status: status, tint: TMDesign.openAI,
+                        lastSync: state.lastSync, windows: codexWindows(state),
+                        problem: state.error.map { RowProblem.from(service: name, error: $0, accountKey: "codex") })
     }
 
     /// Command Code GOAT quota (experimental private billing API).
-    /// Shows the last good snapshot while a refresh is in flight — never a
-    /// Stale interstitial — and replaces it when fresh data lands.
+    /// Shows the last good snapshot while a refresh is in flight.
     private var commandCodeStatusRow: some View {
         let state = ccQuota.state
         let name = "Command Code GOAT"
-        let stale = state.lastSync > 0
-            && now.timeIntervalSince1970 - TimeInterval(state.lastSync) > 120
-        var status = state.configured ? "Loading" : "Not configured"
-        var resetSuffix: String?
-        var staleBadge: String?
-        if let percent = state.monthlyUsedPercent {
-            // Known plan: remaining = 100 − used. Cached value is shown
-            // while refreshing; it updates in place when new data lands.
-            status = "\(Int((100 - percent).rounded()))% monthly left"
-            if let end = state.billingPeriodEnd {
-                let remaining = end.timeIntervalSince1970 - now.timeIntervalSince1970
-                if remaining > 0 {
-                    resetSuffix = "resets in \(Format.remaining(Int64(remaining)))"
-                }
-            }
-            if stale {
-                let age = now.timeIntervalSince1970 - TimeInterval(state.lastSync)
-                staleBadge = "\(Format.remaining(Int64(age))) ago"
-            }
-        } else if state.error != nil {
+        let status: String
+        if state.error != nil {
             status = "Error"
         } else if let remaining = state.monthlyCreditsRemaining {
             // Unknown plan or no allowance: show remaining only, no percent.
             status = "\(Format.money(remaining)) left"
-        } else if state.configured && state.lastSync <= 0 {
-            status = "Loading"
+        } else {
+            status = state.configured ? "Loading" : "Not configured"
         }
-        return statusRow(name: name, status: status, tint: TMDesign.commandCode,
-                         statusColor: .primary,
-                         // Star = running low: remaining below 20% (used > 80%).
-                         critical: state.monthlyUsedPercent.map { $0 > 80 } ?? false,
-                         resetSuffix: resetSuffix,
-                         staleBadge: staleBadge,
-                         windows: [window("Monthly", state.monthlyUsedPercent,
-                                          reset: state.billingPeriodEnd.map { Int64($0.timeIntervalSince1970) },
-                                          duration: 30 * 86400)].compactMap { $0 },
-                         problem: state.error.map { RowProblem.from(service: name, error: $0, accountKey: "cc") })
+        return quotaRow(name: name, status: status, tint: TMDesign.commandCode,
+                        lastSync: state.lastSync,
+                        windows: [window("Monthly", state.monthlyUsedPercent,
+                                         reset: state.billingPeriodEnd.map { Int64($0.timeIntervalSince1970) },
+                                         duration: 30 * 86400)].compactMap { $0 },
+                        problem: state.error.map { RowProblem.from(service: name, error: $0, accountKey: "cc") })
     }
 
     /// Grok's one weekly pool (Chat, Imagine, Build, Grok Bot), named after
-    /// the linked subscription, else "Grok · <plan>" from the API. The subtitle splits the used
-    /// share by product when the API reports it.
+    /// the linked subscription, else "Grok · <plan>" from the API.
     private var grokStatusRow: some View {
         let state = grokQuota.state
         // A recorded subscription is named in full ("X Subscription
         // Premium"); the API only gives a tier, so that one gets "Grok · ".
         let recorded = GrokQuotaClient.plan(subscriptions: app.subscriptions, apiPlan: nil, now: now)
-        let plan = recorded ?? state.planName.map { "Grok · \($0)" } ?? "Grok"
-        let name = plan
-        let stale = state.lastSync > 0
-            && now.timeIntervalSince1970 - TimeInterval(state.lastSync) > 120
-        var status = state.configured ? "Loading" : (grokQuota.enabled ? "Not configured" : "Off")
-        var resetSuffix: String?
-        var staleBadge: String?
-        if let used = state.usedPercent {
-            status = "\(Int((100 - used).rounded()))% weekly left"
-            resetSuffix = resetText(state.resetAt)
-            if stale {
-                let age = now.timeIntervalSince1970 - TimeInterval(state.lastSync)
-                staleBadge = "\(Format.remaining(Int64(age))) ago"
-            }
-        } else if state.error != nil {
-            status = "Error"
-        }
-        let breakdown = state.products
-            .map { "\($0.displayName) \(Int($0.usedPercent.rounded()))%" }
-            .joined(separator: " · ")
-        return statusRow(name: name, status: status, tint: TMDesign.grok,
-                         statusColor: .primary,
-                         critical: state.usedPercent.map { $0 > 80 } ?? false,
-                         resetSuffix: resetSuffix,
-                         subtitle: breakdown.isEmpty ? nil : breakdown,
-                         staleBadge: staleBadge,
-                         windows: [window("Weekly", state.usedPercent, reset: state.resetAt,
-                                          duration: state.windowSeconds.map(Int64.init) ?? 7 * 86400)].compactMap { $0 },
-                         problem: state.error.map { RowProblem.from(service: name, error: $0, accountKey: "grok") })
+        let name = recorded ?? state.planName.map { "Grok · \($0)" } ?? "Grok"
+        let status = state.error != nil ? "Error"
+            : state.configured ? "Loading"
+            : grokQuota.enabled ? "Not configured" : "Off"
+        return quotaRow(name: name, status: status, tint: TMDesign.grok,
+                        lastSync: state.lastSync,
+                        windows: [window("Weekly", state.usedPercent, reset: state.resetAt,
+                                         duration: state.windowSeconds.map(Int64.init) ?? 7 * 86400)].compactMap { $0 },
+                        problem: state.error.map { RowProblem.from(service: name, error: $0, accountKey: "grok") })
     }
 
-    /// Antigravity's tightest pool takes the value column; the bars are
-    /// `displayLimits`: Gemini's 5h and Weekly, then one per used group.
+    /// Antigravity's bars are `displayLimits`: Gemini's 5h and Weekly, then
+    /// one per used group.
     private var antigravityStatusRow: some View {
         let state = antigravity.state
         let name = AntigravityQuotaClient.plan(subscriptions: app.subscriptions, apiPlan: state.planName)
             ?? "Antigravity"
         let nowSeconds = Int64(now.timeIntervalSince1970)
-        let stale = state.lastSync > 0 && now.timeIntervalSince1970 - TimeInterval(state.lastSync) > 120
-        var status = state.configured ? "Loading" : (antigravity.enabled ? "Not configured" : "Off")
-        var resetSuffix: String?
-        var staleBadge: String?
-        if let tight = state.tightest {
-            status = "\(Int(tight.remaining.rounded()))% left"
-            resetSuffix = resetText(tight.resetAt)
-            if stale {
-                staleBadge = "\(Format.remaining(Int64(now.timeIntervalSince1970) - state.lastSync)) ago"
-            }
-        } else if state.error != nil {
-            status = state.error == AntigravityQuotaClient.notRunning ? "Not running" : "Error"
+        let status: String
+        if let error = state.error {
+            status = error == AntigravityQuotaClient.notRunning ? "Not running" : "Error"
+        } else {
+            status = state.configured ? "Loading" : antigravity.enabled ? "Not configured" : "Off"
         }
         let windows = state.displayLimits.compactMap { label, model in
             window(label, 100 - model.remaining, reset: model.resetAt,
@@ -1232,21 +892,14 @@ struct PopoverHomeView: View {
             if error == AntigravityQuotaClient.notRunning && state.lastSync > 0 { return nil }
             return RowProblem.from(service: "Antigravity", error: error, accountKey: "antigravity")
         }
-        return statusRow(name: name, status: status, tint: TMDesign.antigravity,
-                         statusColor: .primary,
-                         critical: state.tightest.map { $0.remaining < 20 } ?? false,
-                         resetSuffix: resetSuffix,
-                         staleBadge: staleBadge,
-                         windows: Array(windows),
-                         problem: problem)
+        return quotaRow(name: name, status: status, tint: TMDesign.antigravity,
+                        lastSync: state.lastSync, windows: windows, problem: problem)
     }
 
     private var routerStatusRow: some View {
         let state = orClient.state
-        let stale = state.lastOK > 0
-            && now.timeIntervalSince1970 - TimeInterval(state.lastOK) > 120
-        var status: String
-        var staleBadge: String?
+        let status: String
+        var age: String?
         var runway: String?
         if !orClient.hasKey {
             status = "Not configured"
@@ -1261,10 +914,7 @@ struct PopoverHomeView: View {
             runway = BalanceRunway.lowText(
                 balance: balance,
                 dailySpend: BalanceRunway.dailySpend(cumulative: app.orCreditSamples(since: since)))
-            if stale {
-                let age = now.timeIntervalSince1970 - TimeInterval(state.lastOK)
-                staleBadge = "\(Format.remaining(Int64(age))) ago"
-            }
+            age = ageBadge(state.lastOK)
         } else if state.error != nil {
             status = "Error"
         } else if state.isLoading && state.lastOK <= 0 {
@@ -1272,10 +922,10 @@ struct PopoverHomeView: View {
         } else {
             status = "Idle"
         }
-        return statusRow(name: "OpenRouter", status: status,
+        return balanceRow(name: "OpenRouter", status: status,
                          statusColor: orClient.hasKey ? .primary : TMDesign.quiet,
                          critical: runway != nil || state.accountBalance.map { $0 <= 0 } == true,
-                         staleBadge: staleBadge,
+                         staleBadge: age,
                          nameDetail: runway,
                          problem: routerProblem(state))
     }
@@ -1301,7 +951,7 @@ struct PopoverHomeView: View {
         let funded = wallets.filter { $0.total.amount != 0 }
         let shown = funded.isEmpty ? Array(wallets.prefix(1)) : funded
         let balance = shown.isEmpty ? nil : shown.map { $0.total.symbolFormatted }.joined(separator: "  ·  ")
-        return statusRow(name: "DeepSeek", status: balance ?? deepseek.balanceText,
+        return balanceRow(name: "DeepSeek", status: balance ?? deepseek.balanceText,
                          statusColor: state.kind == nil ? TMDesign.quiet : .primary,
                          critical: state.balance?.available == false || deepseekLow(shown) != nil,
                          subtitle: state.balance?.available == false ? "Unavailable for API calls" : nil,
@@ -1369,19 +1019,21 @@ struct PopoverHomeView: View {
         }
     }
 
-    private func statusRow(name: String, status: String, tint: Color = .accentColor,
-                           statusColor: Color,
-                           critical: Bool = false, resetSuffix: String? = nil,
-                           subtitle: String? = nil, subtitleCritical: Bool = false,
-                           staleBadge: String? = nil,
-                           windows: [QuotaWindow] = [],
-                           nameDetail: String? = nil,
-                           problem: RowProblem? = nil) -> some View {
-        StatusRow(name: name, status: status, statusColor: statusColor,
-                  critical: critical, resetSuffix: resetSuffix, subtitle: subtitle,
-                  subtitleCritical: subtitleCritical, staleBadge: staleBadge,
-                  windows: windows, nameDetail: nameDetail, problem: problem, tint: tint,
+    /// `status` shows only while there is no window to draw.
+    private func quotaRow(name: String, status: String, tint: Color, lastSync: Int64,
+                          windows: [QuotaWindow], problem: RowProblem?) -> some View {
+        StatusRow(name: name, status: status,
+                  staleBadge: windows.isEmpty ? nil : ageBadge(lastSync),
+                  windows: windows, problem: problem, tint: tint,
                   expandedWindowID: $expandedQuotaWindowID)
+    }
+
+    private func balanceRow(name: String, status: String, statusColor: Color, critical: Bool,
+                            subtitle: String? = nil, staleBadge: String?,
+                            nameDetail: String?, problem: RowProblem?) -> some View {
+        StatusRow(name: name, status: status, statusColor: statusColor, critical: critical,
+                  subtitle: subtitle, staleBadge: staleBadge, nameDetail: nameDetail,
+                  problem: problem, expandedWindowID: $expandedQuotaWindowID)
     }
 
     private struct CycleQuerySpec: Sendable {
@@ -1495,7 +1147,7 @@ private struct TrendChartView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 if let h = hoveredTrend {
-                    Text("\(shortDayFormatter.string(from: dayFromKey(h.key))) · \(Format.compact(h.tokens))")
+                    Text("\(Format.shortDayKey(h.key)) · \(Format.compact(h.tokens))")
                         .font(TMType.number(TMType.caption))
                         .foregroundStyle(TMDesign.quiet)
                 }
@@ -1556,104 +1208,13 @@ private struct TrendChartView: View {
             .accessibilityLabel("Daily usage trend")
             .accessibilityChildren {
                 ForEach(series, id: \.key) { day in
-                    Text(shortDayFormatter.string(from: dayFromKey(day.key)))
+                    Text(Format.shortDayKey(day.key))
                         .accessibilityValue("\(Format.full(day.tokens)) tokens")
                 }
             }
         }
     }
 }
-
-/// The period choices replace the visible dashboard content, so on macOS 27
-/// this is a tabs control rather than an inspector-style value picker. The
-/// tabs role is also what supplies the native draggable Liquid Glass selection
-/// island shown by system apps. The control draws all chrome itself; there is
-/// no material or glass wrapper.
-private struct NativePeriodSelector: NSViewRepresentable {
-    @Binding var selection: PopoverHomeView.Period
-    var labels: [String]
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(selection: $selection)
-    }
-
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl(
-            labels: labels,
-            trackingMode: .selectOne,
-            target: context.coordinator,
-            action: #selector(Coordinator.selectionChanged(_:))
-        )
-        control.segmentDistribution = .fillEqually
-        control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        control.selectedSegment = selectedIndex
-        control.controlSize = Self.nativeSize
-        if #available(macOS 26.0, *) {
-            control.borderShape = .capsule
-        }
-        if #available(macOS 27.0, *) {
-            control.role = .tabs
-        }
-        control.setAccessibilityLabel("Period")
-        control.setAccessibilityHelp("Changes the usage time range")
-        return control
-    }
-
-    /// Takes the width it is offered and claims none of its own. Its
-    /// intrinsic width (366 pt with these labels) is wider than a card, and
-    /// once the panel measured its content's ideal width that pushed every
-    /// card past the panel's right inset.
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView control: NSSegmentedControl,
-                      context: Context) -> CGSize? {
-        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 0
-        return CGSize(width: width, height: control.intrinsicContentSize.height)
-    }
-
-    func updateNSView(_ control: NSSegmentedControl, context: Context) {
-        context.coordinator.selection = $selection
-        for (index, label) in labels.enumerated() where index < control.segmentCount {
-            if control.label(forSegment: index) != label {
-                control.setLabel(label, forSegment: index)
-            }
-        }
-        // SwiftUI can push the root `.small` environment into the control
-        // after makeNSView; reassert the native size.
-        if control.controlSize != Self.nativeSize {
-            control.controlSize = Self.nativeSize
-            control.invalidateIntrinsicContentSize()
-        }
-        if control.selectedSegment != selectedIndex {
-            control.selectedSegment = selectedIndex
-        }
-    }
-
-    /// The system's metric for a value-selection capsule: extra-large
-    /// (36 pt) on macOS 26 and later, large (28 pt) before.
-    private static var nativeSize: NSControl.ControlSize {
-        if #available(macOS 26.0, *) { return .extraLarge }
-        return .large
-    }
-
-    private var selectedIndex: Int {
-        PopoverHomeView.Period.allCases.firstIndex(of: selection) ?? 0
-    }
-
-    @MainActor
-    final class Coordinator: NSObject {
-        var selection: Binding<PopoverHomeView.Period>
-
-        init(selection: Binding<PopoverHomeView.Period>) {
-            self.selection = selection
-        }
-
-        @objc func selectionChanged(_ sender: NSSegmentedControl) {
-            let periods = PopoverHomeView.Period.allCases
-            guard periods.indices.contains(sender.selectedSegment) else { return }
-            selection.wrappedValue = periods[sender.selectedSegment]
-        }
-    }
-}
-
 
 /// Drives the hero number transition: any change to the token count OR the
 /// compact/full format toggle re-runs the same numericText animation.
@@ -1668,31 +1229,16 @@ private struct HeroValue: Equatable {
 private struct StatusRow: View {
     @AppStorage(QuotaWindow.showsRemainingKey) private var showsRemaining = false
     let name: String
+    /// Shown only when there are no windows (Loading / Error / Off / a balance).
     let status: String
-    let statusColor: Color
+    var statusColor: Color = .primary
     var critical = false
-    /// Now sits under the name rather than under the value, so the name
-    /// column and the value column both read top-to-bottom as "headline,
-    /// then detail" — name/when on the left, percent/percent on the right.
-    var resetSuffix: String?
-    /// A quiet second value under the primary one — for a source that bills
-    /// against more than one window at once (Claude's 5h + weekly), this
-    /// carries the window not already shown as the primary value.
+    /// A quiet line under the status.
     var subtitle: String?
-    /// Puts the ★ on the subtitle line instead of the status line — for a
-    /// source with more than one window, the one running low isn't always
-    /// the one shown as the primary value, and the star has to follow
-    /// whichever number actually earned it.
-    var subtitleCritical = false
-    /// A small pill next to the status text (e.g. "6m ago") flagging that
-    /// the number is cached rather than fresh. Deliberately a capsule, not
-    /// plain text appended to the status string — plain text read as part
-    /// of the sentence and was easy to miss at a glance; a distinct chip
-    /// reads as metadata immediately.
+    /// "6m ago" when the number is cached rather than fresh.
     var staleBadge: String?
     /// Usage windows with live numbers. When present the row becomes
-    /// "name + one bar per window"; the plain status text is only for
-    /// states without numbers (Loading / Error / Off / Subscribed).
+    /// "name + one bar per window".
     var windows: [QuotaWindow] = []
     /// Quiet text on the name's line, right after it (a balance's days left).
     var nameDetail: String?
@@ -1735,7 +1281,7 @@ private struct StatusRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(name)
         .accessibilityValue(Text(windows.isEmpty
-            ? [status, resetSuffix].compactMap { $0 }.joined(separator: " · ")
+            ? [status, subtitle].compactMap { $0 }.joined(separator: " · ")
             : windows.map { showsRemaining
                 ? "\($0.label) \(Int((100 - $0.usedPercent).rounded()))% left"
                 : "\($0.label) \(Int($0.usedPercent.rounded()))% used" }.joined(separator: ", ")))
@@ -1758,37 +1304,23 @@ private struct StatusRow: View {
         .frame(height: TMLayout.quotaPrimaryLineHeight)
     }
 
-    /// Only rows that actually carry a detail line reserve its height; a
-    /// single-value row (OpenRouter's balance) stays one line tall.
-    private var hasSecondLine: Bool { resetSuffix != nil || subtitle != nil }
-
     private var content: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            // Fixed two-line height: an empty Text collapses to zero, so an explicit
-            // frame keeps the row height constant from Loading to data.
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(name)
-                        .font(TMType.medium(TMType.body))
-                        .foregroundStyle(.primary)
-                    if let problem { RowProblemButton(problem: problem) }
-                    if let nameDetail {
-                        Text(nameDetail)
-                            .font(TMType.number(TMType.caption))
-                            .foregroundStyle(critical ? TMDesign.danger : TMDesign.quiet)
-                    }
-                }
-                .lineLimit(1)
-                .frame(height: TMLayout.quotaPrimaryLineHeight, alignment: .leading)
-                if hasSecondLine {
-                    Text(resetSuffix ?? "")
-                        .font(TMType.number(TMType.micro))
-                        .foregroundStyle(TMDesign.quiet)
-                        .lineLimit(1)
-                        .frame(height: TMLayout.quotaSecondaryLineHeight, alignment: .leading)
-                        .opacity(resetSuffix == nil ? 0 : 1)
+            // Explicit line heights keep the row's height constant from
+            // Loading to data.
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(name)
+                    .font(TMType.medium(TMType.body))
+                    .foregroundStyle(.primary)
+                if let problem { RowProblemButton(problem: problem) }
+                if let nameDetail {
+                    Text(nameDetail)
+                        .font(TMType.number(TMType.caption))
+                        .foregroundStyle(critical ? TMDesign.danger : TMDesign.quiet)
                 }
             }
+            .lineLimit(1)
+            .frame(height: TMLayout.quotaPrimaryLineHeight, alignment: .leading)
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 2) {
                 HStack(spacing: 5) {
@@ -1812,13 +1344,12 @@ private struct StatusRow: View {
                     }
                 }
                 .frame(height: TMLayout.quotaPrimaryLineHeight, alignment: .trailing)
-                if hasSecondLine {
-                    Text((subtitleCritical ? "★ " : "") + (subtitle ?? ""))
+                if let subtitle {
+                    Text(subtitle)
                         .font(TMType.number(TMType.micro))
                         .foregroundStyle(TMDesign.quiet)
                         .lineLimit(1)
                         .frame(height: TMLayout.quotaSecondaryLineHeight, alignment: .trailing)
-                        .opacity(subtitle == nil ? 0 : 1)
                 }
             }
             .layoutPriority(1)
@@ -1855,53 +1386,6 @@ private enum HistoryMode: String, CaseIterable {
 
     var symbol: String { self == .heatmap ? "square.grid.3x3.fill" : "chart.xyaxis.line" }
     var title: String { self == .heatmap ? "Heatmap" : "Trend" }
-}
-
-/// Icon-only NSSegmentedControl for the Activity card, styled like
-/// `NativePeriodSelector`.
-private struct NativeHistorySelector: NSViewRepresentable {
-    @Binding var selection: HistoryMode
-
-    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
-
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let modes = HistoryMode.allCases
-        let control = NSSegmentedControl(
-            images: modes.map { NSImage(systemSymbolName: $0.symbol, accessibilityDescription: $0.title) ?? NSImage() },
-            trackingMode: .selectOne,
-            target: context.coordinator,
-            action: #selector(Coordinator.selectionChanged(_:)))
-        control.controlSize = .small
-        if #available(macOS 26.0, *) {
-            control.borderShape = .capsule
-        }
-        if #available(macOS 27.0, *) {
-            control.role = .tabs
-        }
-        for (index, mode) in modes.enumerated() {
-            control.setToolTip(mode.title, forSegment: index)
-        }
-        control.selectedSegment = modes.firstIndex(of: selection) ?? 0
-        return control
-    }
-
-    func updateNSView(_ control: NSSegmentedControl, context: Context) {
-        context.coordinator.selection = $selection
-        let index = HistoryMode.allCases.firstIndex(of: selection) ?? 0
-        if control.selectedSegment != index { control.selectedSegment = index }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject {
-        var selection: Binding<HistoryMode>
-        init(selection: Binding<HistoryMode>) { self.selection = selection }
-
-        @objc func selectionChanged(_ sender: NSSegmentedControl) {
-            let modes = HistoryMode.allCases
-            guard modes.indices.contains(sender.selectedSegment) else { return }
-            selection.wrappedValue = modes[sender.selectedSegment]
-        }
-    }
 }
 
 /// Popover section card: faint tonal fill, continuous corners, and a title
@@ -1999,6 +1483,7 @@ struct QuotaWindow {
 /// number sits at the end of the bar it measures, and the bar gets the full
 /// row width instead of being squeezed between columns.
 struct QuotaWindowLine: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let window: QuotaWindow
     let tint: Color
     var isExpanded: Bool = false
@@ -2038,9 +1523,11 @@ struct QuotaWindowLine: View {
                         .foregroundStyle(.primary)
                         .frame(minWidth: 28, alignment: .trailing)
                 }
-                QuotaBar(fillPercent: shownPercent,
+                UsageBar(fillPercent: shownPercent,
                          tint: tint,
+                         height: 4, trackOpacity: 0.06,
                          elapsed: window.barElapsed(showsRemaining: showsRemaining))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: shownPercent)
             }
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
@@ -2135,54 +1622,6 @@ private struct DrawerShareBar: View {
                     .fill(tint)
                     .frame(width: fraction > 0 ? max(geo.size.width * min(fraction, 1), 4) : 0)
             }
-        }
-        .frame(height: 4)
-        .accessibilityHidden(true)
-    }
-}
-
-/// Quota bar: fills rightward to the selected used or remaining percentage.
-/// Filled with the service's color at every usage level.
-///
-/// With a time mark, solid color runs to whichever comes first, usage or
-/// elapsed time; the stretch between the two is one step lighter. Behind
-/// time it is a darker track (headroom); past time it is a paler fill
-/// (using the window faster than it passes). Either way the solid edge is
-/// the time mark, so it never disappears under the fill.
-private struct QuotaBar: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// 0…100, in the selected used or remaining mode.
-    let fillPercent: Double
-    let tint: Color
-    /// 0…1 share of the window's time already passed; nil draws a plain gauge.
-    var elapsed: Double?
-
-    var body: some View {
-        let fill = min(max(fillPercent / 100, 0), 1)
-        GeometryReader { geo in
-            let fillWidth = fill > 0 ? max(geo.size.width * fill, 4) : 0
-            let timeWidth = elapsed.map { $0 > 0 ? max(geo.size.width * min($0, 1), 4) : 0 }
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.06))
-                if let timeWidth, fillWidth > timeWidth {
-                    Capsule()
-                        .fill(tint.opacity(0.45))
-                        .frame(width: fillWidth)
-                    Capsule()
-                        .fill(tint)
-                        .frame(width: timeWidth)
-                } else {
-                    if let timeWidth, timeWidth > 0 {
-                        Capsule()
-                            .fill(Color.primary.opacity(0.12))
-                            .frame(width: timeWidth)
-                    }
-                    Capsule()
-                        .fill(tint)
-                        .frame(width: fillWidth)
-                }
-            }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: fill)
         }
         .frame(height: 4)
         .accessibilityHidden(true)
@@ -2473,7 +1912,7 @@ struct PopoverHeatmap: View {
                         }
                 }
                 if let h = hoveredDay {
-                    Text("\(shortDayFormatter.string(from: dayFromKey(h.key))) · \(Format.compact(h.tokens))")
+                    Text("\(Format.shortDayKey(h.key)) · \(Format.compact(h.tokens))")
                         .font(TMType.number(TMType.micro))
                         .foregroundStyle(TMDesign.quiet)
                         .lineLimit(1)
@@ -2526,7 +1965,7 @@ struct PopoverHeatmap: View {
                   : Color.primary.opacity(0.08))
             .frame(width: size, height: size)
             .accessibilityElement()
-            .accessibilityLabel(key.map { shortDayFormatter.string(from: dayFromKey($0)) } ?? "")
+            .accessibilityLabel(key.map { Format.shortDayKey($0) } ?? "")
             .accessibilityValue("\(Format.full(v)) tokens")
             .accessibilityHidden(key == nil)
     }

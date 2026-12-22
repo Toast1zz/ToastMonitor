@@ -50,13 +50,13 @@ final class UsageQueryServiceTests: XCTestCase {
         let recent = UsagePeriodConfiguration(mode: .recent, weekStart: .monday)
         let first = await loadLight(recent)
         let second = await loadLight(recent)
-        XCTAssertEqual(first.allTokens, second.allTokens)
+        XCTAssertEqual(first[.all].tokens, second[.all].tokens)
         XCTAssertEqual(service.cacheDiagnostics().lightComputations, 1,
                        "identical cache keys should reuse the light snapshot")
 
         XCTAssertTrue(database.insertTurns([makeTurn(eventID: "query-cache-v1", input: 100)]))
         let afterInsert = await loadLight(recent)
-        XCTAssertGreaterThan(afterInsert.allTokens, first.allTokens)
+        XCTAssertGreaterThan(afterInsert[.all].tokens, first[.all].tokens)
         XCTAssertEqual(service.cacheDiagnostics().lightComputations, 2,
                        "a committed data-version change must invalidate the cache")
 
@@ -73,13 +73,13 @@ final class UsageQueryServiceTests: XCTestCase {
         XCTAssertTrue(database.insertTurns([turn]))
         let configuration = UsagePeriodConfiguration(mode: .recent, weekStart: .monday)
         let api = await loadLight(configuration)
-        XCTAssertGreaterThan(api.costAll.estimated, 0)
+        XCTAssertGreaterThan(api[.all].cost.estimated, 0)
 
         XCTAssertTrue(database.setSetting("codex_billing_mode", "subscription"))
         await invalidateBillingCaches()
         let subscription = await loadLight(configuration)
-        XCTAssertEqual(subscription.costAll.estimated, 0, accuracy: 0.001)
-        XCTAssertEqual(subscription.allTokens, api.allTokens)
+        XCTAssertEqual(subscription[.all].cost.estimated, 0, accuracy: 0.001)
+        XCTAssertEqual(subscription[.all].tokens, api[.all].tokens)
     }
     func testRapidBillingToggleSuccessThenFailureReconcilesPersistedModeAndSnapshot() async {
         XCTAssertTrue(database.setSetting("codex_billing_mode", "api"))
@@ -89,7 +89,7 @@ final class UsageQueryServiceTests: XCTestCase {
                                                         outputTokens: 500, cacheRead: 0, cacheWrite: 0, cost: 12.5)]))
         let configuration = UsagePeriodConfiguration(mode: .recent, weekStart: .monday)
         let initialAPI = await loadLight(configuration)
-        XCTAssertGreaterThan(initialAPI.costAll.estimated, 0)
+        XCTAssertGreaterThan(initialAPI[.all].cost.estimated, 0)
 
         let persistenceQueue = DispatchQueue(label: "billing-rapid-test.persistence")
         let releaseWrites = DispatchSemaphore(value: 0)
@@ -122,9 +122,9 @@ final class UsageQueryServiceTests: XCTestCase {
         XCTAssertEqual(database.setting("codex_billing_mode"), "subscription")
         XCTAssertEqual(selectedMode, "subscription", "latest failed toggle restores the committed selection")
         let final = await loadLight(configuration)
-        XCTAssertEqual(final.costAll.estimated, 0, accuracy: 0.001,
+        XCTAssertEqual(final[.all].cost.estimated, 0, accuracy: 0.001,
                        "stale success must invalidate the cached API cost after the later write fails")
-        XCTAssertEqual(final.allTokens, initialAPI.allTokens)
+        XCTAssertEqual(final[.all].tokens, initialAPI[.all].tokens)
     }
     func testRapidBillingToggleSuccessThenSuccessReturnsToAPI() async {
         XCTAssertTrue(database.setSetting("codex_billing_mode", "api"))
@@ -134,7 +134,7 @@ final class UsageQueryServiceTests: XCTestCase {
                                                         outputTokens: 500, cacheRead: 0, cacheWrite: 0, cost: 12.5)]))
         let configuration = UsagePeriodConfiguration(mode: .recent, weekStart: .monday)
         let initial = await loadLight(configuration)
-        XCTAssertGreaterThan(initial.costAll.estimated, 0)
+        XCTAssertGreaterThan(initial[.all].cost.estimated, 0)
 
         let queue = DispatchQueue(label: "billing-rapid-success.persistence")
         let release = DispatchSemaphore(value: 0)
@@ -156,7 +156,7 @@ final class UsageQueryServiceTests: XCTestCase {
         XCTAssertEqual(database.setting("codex_billing_mode"), "api")
         XCTAssertEqual(selectedMode, "api")
         let final = await loadLight(configuration)
-        XCTAssertEqual(final.costAll.estimated, initial.costAll.estimated, accuracy: 0.001,
+        XCTAssertEqual(final[.all].cost.estimated, initial[.all].cost.estimated, accuracy: 0.001,
                        "both successful commits must leave the recomputed snapshot in API mode")
     }
 
@@ -182,7 +182,7 @@ final class UsageQueryServiceTests: XCTestCase {
         XCTAssertEqual(sqlite3_exec(raw, "CREATE TRIGGER fail_billing_setting BEFORE INSERT ON settings WHEN NEW.k='codex_billing_mode' BEGIN SELECT RAISE(ABORT, 'forced setting failure'); END;", nil, nil, nil), SQLITE_OK)
         XCTAssertFalse(database.setSetting("codex_billing_mode", "subscription"))
         let after = await loadLight(configuration)
-        XCTAssertEqual(after.costAll.estimated, before.costAll.estimated, accuracy: 0.001)
+        XCTAssertEqual(after[.all].cost.estimated, before[.all].cost.estimated, accuracy: 0.001)
         XCTAssertEqual(database.setting("codex_billing_mode"), nil)
     }
 
@@ -224,7 +224,7 @@ final class UsageQueryServiceTests: XCTestCase {
         func hasEstimate() async -> Bool {
             await withCheckedContinuation { continuation in
                 service.loadLightSnapshot(configuration: configuration) { light in
-                    continuation.resume(returning: light.byToolAll.contains {
+                    continuation.resume(returning: light[.all].byTool.contains {
                         $0.tool == ClaudeNonLocalEstimator.estimateToolLabel
                     })
                 }
@@ -237,6 +237,35 @@ final class UsageQueryServiceTests: XCTestCase {
         XCTAssertTrue(afterMargin, "no DB write marks this moment, so the cache key has to")
         _ = await hasEstimate()
         XCTAssertEqual(service.cacheDiagnostics().lightComputations, 2)
+    }
+
+    /// The estimate scans every Claude turn, so a new turn alone must not
+    /// rerun it; a new quota sample must.
+    func testElsewhereEstimateIsReusedAcrossNewTurns() async {
+        let clock = TestClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let service = UsageQueryService(database: database, now: { clock.date })
+        func load() async {
+            await withCheckedContinuation { continuation in
+                service.loadLightSnapshot(configuration: .init()) { _ in continuation.resume() }
+            }
+        }
+        await load()
+        XCTAssertTrue(database.insertTurns([makeTurn(eventID: "elsewhere-1", input: 100)]))
+        await load()
+        XCTAssertEqual(service.cacheDiagnostics().lightComputations, 2)
+        XCTAssertEqual(service.cacheDiagnostics().elsewhereComputations, 1)
+
+        XCTAssertTrue(database.insertClaudeQuotaSample(ClaudeNonLocalEstimator.Sample(
+            ts: 1_799_999_000, weeklyPct: 40, weeklyReset: 1_800_086_400, fiveHourPct: 10, fiveHourReset: 1_800_010_000)))
+        await load()
+        XCTAssertEqual(service.cacheDiagnostics().elsewhereComputations, 2)
+    }
+
+    func testDataVersionKeySeesASecondWalletInTheSameSecond() {
+        database.insertDeepSeekBalance(currency: "CNY", amount: 1, ts: 1_800_000_000)
+        let key = database.dataVersionKey()
+        database.insertDeepSeekBalance(currency: "USD", amount: 1, ts: 1_800_000_000)
+        XCTAssertNotEqual(database.dataVersionKey(), key)
     }
 
     private func makeTurn(eventID: String, input: Int64) -> TurnRecord {

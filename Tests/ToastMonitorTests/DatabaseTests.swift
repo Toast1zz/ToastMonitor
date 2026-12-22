@@ -155,11 +155,10 @@ final class DatabaseTests: XCTestCase {
         XCTAssertEqual(db.turnCount(), 1, "同一事件重放被重复导入")
     }
 
-    func testLateRemoteEventIsImportedDespiteExistingWatermark() {
+    func testLateRemoteEventIsImported() {
         let now = Int64(Date().timeIntervalSince1970)
         let oldTimestamp = now - 3_600
         XCTAssertTrue(db.setSetting("src_claude", "remote"))
-        XCTAssertTrue(db.setSetting("remote_watermark_claude", "\(now):z"))
 
         let row: [String: Any] = [
             "tool": "claude",
@@ -174,7 +173,7 @@ final class DatabaseTests: XCTestCase {
         HermesRemoteClient.shared.importFeed(["rows": [row]], database: db)
 
         let turns = db.turns(sessionTool: "claude", sessionID: "late-session")
-        XCTAssertEqual(turns.count, 1, "event identity must admit rows older than the timestamp watermark")
+        XCTAssertEqual(turns.count, 1, "event identity must admit old rows")
         XCTAssertEqual(turns.first?.ts, oldTimestamp)
     }
 
@@ -205,16 +204,16 @@ final class DatabaseTests: XCTestCase {
         HermesRemoteClient.shared.importFeed(["rows": [first]], database: db)
         XCTAssertEqual(db.turns(sessionTool: "hermes", sessionID: "remote-cumulative").reduce(Int64(0)) { $0 + $1.input }, 100)
 
-        // Fail after the hm_d baseline was written, while the watermark is
-        // being persisted. The outer transaction rolls back both writes.
+        // Fail while the hm_d baseline is being persisted, after the turns
+        // were inserted. The outer transaction rolls back both writes.
         var raw: OpaquePointer?
         XCTAssertEqual(sqlite3_open(tmpPath, &raw), SQLITE_OK)
         defer { if let raw { sqlite3_close(raw) } }
-        XCTAssertEqual(sqlite3_exec(raw, "CREATE TRIGGER fail_hermes_watermark BEFORE INSERT ON settings WHEN NEW.k='remote_watermark_hermes' BEGIN SELECT RAISE(ABORT, 'forced watermark failure'); END;", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(raw, "CREATE TRIGGER fail_hermes_baseline BEFORE INSERT ON settings WHEN NEW.k LIKE 'hm_d|%' BEGIN SELECT RAISE(ABORT, 'forced baseline failure'); END;", nil, nil, nil), SQLITE_OK)
         HermesRemoteClient.shared.importFeed(["rows": [hermesCumulativeRow(input: 200, id: "feed-200")]], database: db)
         XCTAssertEqual(db.turns(sessionTool: "hermes", sessionID: "remote-cumulative").reduce(Int64(0)) { $0 + $1.input }, 100,
                        "failed transaction must not retain staged turns")
-        XCTAssertEqual(sqlite3_exec(raw, "DROP TRIGGER fail_hermes_watermark;", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(raw, "DROP TRIGGER fail_hermes_baseline;", nil, nil, nil), SQLITE_OK)
 
         HermesRemoteClient.shared.importFeed(["rows": [hermesCumulativeRow(input: 200, id: "feed-200")]], database: db)
         XCTAssertEqual(db.turns(sessionTool: "hermes", sessionID: "remote-cumulative").reduce(Int64(0)) { $0 + $1.input }, 200,
@@ -250,25 +249,6 @@ final class DatabaseTests: XCTestCase {
         })
         XCTAssertEqual(db.setting("transaction-cache"), "committed")
     }
-    func testClearAllRetainsHermesHighWatermarkAndPreferencesButClearsQuotaSamples() {
-        let now = Int64(Date().timeIntervalSince1970)
-        XCTAssertTrue(db.setSetting("user_preference", "kept"))
-        XCTAssertTrue(db.setSetting("hm_d|remote-cumulative|m||", "100,0,0,0,0,0"))
-        XCTAssertTrue(db.setSetting("src_hermes", "remote"))
-        XCTAssertTrue(db.insertClaudeQuotaSample(.init(ts: now, weeklyPct: 50, weeklyReset: now + 1000,
-                                                       fiveHourPct: 25, fiveHourReset: now + 100)))
-        XCTAssertTrue(db.clearAllData())
-        XCTAssertTrue(db.claudeQuotaSamples(since: 0).isEmpty)
-        XCTAssertEqual(db.claudeQuotaSampleMarker(), "0:0")
-        XCTAssertEqual(db.setting("user_preference"), "kept")
-        XCTAssertEqual(db.setting("hm_d|remote-cumulative|m||"), "100,0,0,0,0,0")
-
-        HermesRemoteClient.shared.importFeed(["rows": [hermesCumulativeRow(input: 150, id: "post-clear")]], database: db)
-        XCTAssertEqual(db.turns(sessionTool: "hermes", sessionID: "remote-cumulative").reduce(Int64(0)) { $0 + $1.input }, 50,
-                       "post-clear polling must import only growth beyond retained remote high-water")
-    }
-
-
     func testCanonicalEventSupersedesDerivedMigrationRow() {
         let legacy = TurnRecord(tool: .claude, sessionID: "s1", project: "p", model: "m",
                                 ts: 100, inputTokens: 10, outputTokens: 5,
@@ -994,7 +974,7 @@ extension DatabaseTests {
     /// snapshot-cache key via the `data_version` bump. resetLocalUsage deletes
     /// only the codex rows while a claude row keeps MAX(id) untouched — with
     /// the MAX(id)-based turns key and no bump, the key would not change.
-    func testDataVersionKeyChangesAfterResetAndClear() {
+    func testFailedResetKeepsDataVersionKey() {
         let now = Int64(Date().timeIntervalSince1970)
         let codex = TurnRecord(tool: .codex, sessionID: "s-codex", project: nil, model: "m",
                                ts: now, inputTokens: 10, outputTokens: 5,
@@ -1009,10 +989,6 @@ extension DatabaseTests {
                                          codexPaths: ["/tmp/rollout-2026-01-01T00-00-00-s-codex.jsonl"]))
         XCTAssertEqual(db.dataVersionKey(), keyAfterInsert,
                        "a failed reset must leave the snapshot intact")
-
-        XCTAssertTrue(db.clearAllData())
-        XCTAssertNotEqual(db.dataVersionKey(), keyAfterInsert,
-                          "clearAllData must invalidate the snapshot cache key (DB-1)")
     }
 
     /// DB-3: after a successful restore the connection is re-opened so
@@ -1173,18 +1149,10 @@ extension DatabaseTests {
                                                         isManagementKey: false) }
         XCTAssertTrue(db.insertORSnapshot(snap(old)))
         XCTAssertTrue(db.insertORSnapshot(snap(recent)))
-        let og = { (ts: Int64) in Database.OGSnapshot(ts: ts, rollingPct: 1, rollingReset: ts,
-                                                      weeklyPct: 1, weeklyReset: ts, monthlyPct: 1, monthlyReset: ts) }
-        XCTAssertTrue(db.insertOGSnapshot(og(old)))
-        XCTAssertTrue(db.insertOGSnapshot(og(recent)))
-        XCTAssertEqual(db.orSnapshots(limit: 100).count, 2)
-        XCTAssertEqual(db.ogSnapshots(limit: 100).count, 2)
+        XCTAssertEqual(openRouterSnapshotTimes(), [old, recent])
 
         db.pruneOldSnapshots(now: now)
-        XCTAssertEqual(db.orSnapshots(limit: 100).count, 1)
-        XCTAssertEqual(db.orSnapshots(limit: 100).first?.ts, recent)
-        XCTAssertEqual(db.ogSnapshots(limit: 100).count, 1)
-        XCTAssertEqual(db.ogSnapshots(limit: 100).first?.ts, recent)
+        XCTAssertEqual(openRouterSnapshotTimes(), [recent])
     }
 
     /// DB-7: the snapshot insert paths prune at most once per hour
@@ -1199,7 +1167,7 @@ extension DatabaseTests {
         // Throttle armed: inserting an old row must NOT prune.
         XCTAssertTrue(db.setSetting("snapshot_prune_last", "\(now)"))
         XCTAssertTrue(db.insertORSnapshot(snap))
-        XCTAssertEqual(db.orSnapshots(limit: 100).count, 1)
+        XCTAssertEqual(openRouterSnapshotTimes(), [old])
 
         // Throttle expired: the next insert prunes the old row.
         XCTAssertTrue(db.setSetting("snapshot_prune_last", "0"))
@@ -1207,9 +1175,20 @@ extension DatabaseTests {
                                                 usageMonthly: 2, limit: nil, limitRemaining: nil, limitReset: nil,
                                                 isFreeTier: false, creditsTotal: nil, creditsUsage: nil,
                                                 accountUsage: nil, accountBalance: nil, isManagementKey: false)))
-        let remaining = db.orSnapshots(limit: 100)
-        XCTAssertEqual(remaining.count, 1)
-        XCTAssertEqual(remaining.first?.ts, now)
+        XCTAssertEqual(openRouterSnapshotTimes(), [now])
+    }
+
+    /// Reads the table on its own connection, oldest first.
+    private func openRouterSnapshotTimes() -> [Int64] {
+        var raw: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(tmpPath, &raw), SQLITE_OK)
+        defer { sqlite3_close(raw) }
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(raw, "SELECT ts FROM openrouter_snapshots ORDER BY ts;", -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        var out: [Int64] = []
+        while sqlite3_step(stmt) == SQLITE_ROW { out.append(sqlite3_column_int64(stmt, 0)) }
+        return out
     }
 
 
@@ -1325,8 +1304,10 @@ extension DatabaseTests {
                                 cacheRead: 0, cacheWrite: 0,
                                 cost: 0.01, eventID: "claude:a", costQuality: "estimated")
         XCTAssertTrue(db.insertTurns([omp, ompZero, claude]))
-        XCTAssertEqual(db.relabelOmpProviderCosts(force: true), 1)
-        XCTAssertEqual(db.relabelOmpProviderCosts(force: true), 0, "already labelled rows are not touched")
+        db.setSetting("omp_actual_cost_quality_v1", nil)
+        XCTAssertEqual(db.relabelOmpProviderCosts(), 1)
+        db.setSetting("omp_actual_cost_quality_v1", nil)
+        XCTAssertEqual(db.relabelOmpProviderCosts(), 0, "already labelled rows are not touched")
         let breakdown = db.costBreakdown(from: 0, to: Int64.max)
         XCTAssertEqual(breakdown.actual, 0.0027, accuracy: 0.0000001)
         XCTAssertEqual(breakdown.estimated, 0.01, accuracy: 0.0000001)

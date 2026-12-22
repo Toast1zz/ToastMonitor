@@ -255,11 +255,10 @@ final class UpdateManager: ObservableObject {
 
         // ditto unzips preserving symlinks/permissions; zip bombs are bounded
         // by the earlier SHA-256 artifact size check on the archive itself.
-        let unzipStatus = try Self.runProcessSync(
-            executable: URL(fileURLWithPath: "/usr/bin/ditto"),
-            arguments: ["-x", "-k", archive.path, staging.path],
-            timeout: 60)
-        guard unzipStatus == 0 else {
+        let unzip = BoundedProcess.run(executable: "/usr/bin/ditto",
+                                       arguments: ["-x", "-k", archive.path, staging.path],
+                                       timeout: 60)
+        guard unzip?.status == 0 else {
             throw UpdateChecker.CheckError.malformedManifest
         }
 
@@ -435,31 +434,9 @@ final class UpdateManager: ObservableObject {
     exit 1
     """
 
-    nonisolated private static func runProcessSync(executable: URL, arguments: [String], timeout: TimeInterval) throws -> Int32 {
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        try process.run()
-        if exited.wait(timeout: .now() + timeout) == .timedOut {
-            if process.isRunning { process.terminate() }
-            if exited.wait(timeout: .now() + 2) == .timedOut,
-               process.isRunning, process.processIdentifier > 0 {
-                kill(process.processIdentifier, SIGKILL)
-            }
-            process.waitUntilExit()
-            throw UpdateChecker.CheckError.malformedManifest
-        }
-        process.waitUntilExit()
-        return process.terminationStatus
-    }
-
     nonisolated private static func clearQuarantine(_ url: URL) {
-        _ = try? runProcessSync(
-            executable: URL(fileURLWithPath: "/usr/bin/xattr"),
+        _ = BoundedProcess.run(
+            executable: "/usr/bin/xattr",
             arguments: ["-dr", "com.apple.quarantine", url.path],
             timeout: 10)
     }

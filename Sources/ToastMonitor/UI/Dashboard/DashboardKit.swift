@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Building blocks shared by the four dashboard pages.
+/// Building blocks shared by the dashboard pages.
 ///
 /// The dashboard is the roomy sibling of the popover: the same tonal cards,
 /// title-case headings and stacked share bars, laid out on a grid instead of a
@@ -144,39 +144,11 @@ struct ShareBar: View {
     let items: [ShareItem]
     var height: CGFloat = 8
 
-    static func segmentWidths(values: [Int64], availableWidth: CGFloat, gap: CGFloat = 2) -> [CGFloat] {
-        let positive = values.filter { $0 > 0 }
-        guard !positive.isEmpty, availableWidth > 0 else { return [] }
-        let totalGap = CGFloat(max(positive.count - 1, 0)) * gap
-        let usable = max(0, availableWidth - totalGap)
-        guard usable > 0 else { return Array(repeating: 0, count: positive.count) }
-        let total = Double(positive.reduce(0, +))
-        let minSeg = min(3, usable / CGFloat(positive.count))
-        var widths = positive.map { usable * CGFloat(Double($0) / total) }
-        var deficit: CGFloat = 0
-        var surplusTotal: CGFloat = 0
-        for i in widths.indices {
-            if widths[i] < minSeg {
-                deficit += minSeg - widths[i]
-                widths[i] = minSeg
-            } else {
-                surplusTotal += widths[i] - minSeg
-            }
-        }
-        if deficit > 0, surplusTotal > 0 {
-            let scale = min(1, deficit / surplusTotal)
-            for i in widths.indices where widths[i] > minSeg {
-                widths[i] -= (widths[i] - minSeg) * scale
-            }
-        }
-        return widths
-    }
-
     var body: some View {
         GeometryReader { geo in
             let active = items.filter { $0.value > 0 }
-            let widths = Self.segmentWidths(values: active.map(\.value), availableWidth: geo.size.width)
-            HStack(spacing: 2) {
+            let widths = SourceBar.widths(for: active.map { Double($0.value) }, in: geo.size.width)
+            HStack(spacing: SourceBar.gap) {
                 ForEach(Array(zip(active, widths).enumerated()), id: \.offset) { _, pair in
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(pair.0.color)
@@ -246,46 +218,6 @@ struct ShareList: View {
     }
 }
 
-/// Gauge bar: fills rightward to the percentage it is given.
-struct DashUsageBar: View {
-    /// 0…100.
-    let fillPercent: Double
-    let tint: Color
-    var height: CGFloat = 6
-    /// 0…1 share of the window's time already passed; nil draws a plain gauge.
-    var elapsed: Double? = nil
-
-    var body: some View {
-        let used = min(max(fillPercent, 0), 100) / 100
-        GeometryReader { geo in
-            let fillWidth = used > 0 ? max(geo.size.width * used, height) : 0
-            let timeWidth = elapsed.map { $0 > 0 ? max(geo.size.width * min($0, 1), height) : 0 }
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.09))
-                if let timeWidth, fillWidth > timeWidth {
-                    Capsule()
-                        .fill(tint.opacity(0.45))
-                        .frame(width: fillWidth)
-                    Capsule()
-                        .fill(tint)
-                        .frame(width: timeWidth)
-                } else {
-                    if let timeWidth, timeWidth > 0 {
-                        Capsule()
-                            .fill(Color.primary.opacity(0.12))
-                            .frame(width: timeWidth)
-                    }
-                    Capsule()
-                        .fill(tint)
-                        .frame(width: fillWidth)
-                }
-            }
-        }
-        .frame(height: height)
-        .accessibilityHidden(true)
-    }
-}
-
 /// Round-cornered tool/service glyph: the brand color as a wash behind a
 /// symbol in that color.
 struct DashGlyph: View {
@@ -304,12 +236,9 @@ struct DashGlyph: View {
     }
 }
 
-/// The system value-selection control, as in the popover's period selector:
-/// an `NSSegmentedControl` (capsule, extra-large on macOS 26+, `tabs` role on
-/// 27 for the draggable Liquid Glass selection). SwiftUI's own segmented
-/// picker still draws the flat pre-Liquid Glass bezel. Sized to its content;
-/// the segments name themselves, so it needs no caption.
-struct DashSegmented<Value: Hashable & Identifiable>: View {
+/// `SegmentedControl` sized to its content; the segments name themselves, so
+/// it needs no caption.
+struct DashSegmented<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [Value]
     let title: (Value) -> String
@@ -321,7 +250,7 @@ struct DashSegmented<Value: Hashable & Identifiable>: View {
         SegmentedControl(selection: $selection, options: options, title: title,
                          accessibilityName: accessibilityName)
             .fixedSize()
-            .modifier(SegmentedControlSize())
+            .primarySegmentedSize()
             // Measured on macOS 27: bare, the capsule overhangs its row by 6.5 pt
             // on each side, past the cards and into the next control. With any
             // padding it lays out at full width and lines up with the cards.
@@ -329,75 +258,41 @@ struct DashSegmented<Value: Hashable & Identifiable>: View {
     }
 }
 
-/// The control size is set through the environment, not on the control:
-/// SwiftUI writes the environment's size into a represented control on every
-/// update, so a size set only on the control was reset and re-applied each
-/// refresh, and the control visibly resized whenever the data changed.
-private struct SegmentedControlSize: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content.environment(\.controlSize, .extraLarge)
-        } else {
-            content.environment(\.controlSize, .large)
-        }
-    }
+struct DashSort<Column: Equatable>: Equatable {
+    var column: Column
+    var ascending: Bool
 }
 
-private struct SegmentedControl<Value: Hashable & Identifiable>: NSViewRepresentable {
-    @Binding var selection: Value
-    let options: [Value]
-    let title: (Value) -> String
-    var accessibilityName: String
+/// Clickable column title: the first click sorts by the column, the next one
+/// reverses it.
+struct DashSortHeader<Column: Equatable>: View {
+    let title: String
+    let column: Column
+    var startsAscending = false
+    @Binding var sort: DashSort<Column>?
 
-    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
-
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl(
-            labels: options.map(title),
-            trackingMode: .selectOne,
-            target: context.coordinator,
-            action: #selector(Coordinator.selectionChanged(_:))
-        )
-        control.segmentDistribution = .fit
-        control.selectedSegment = selectedIndex
-        if #available(macOS 26.0, *) {
-            control.borderShape = .capsule
+    var body: some View {
+        let active = sort?.column == column
+        let ascending = sort?.ascending ?? false
+        Button {
+            sort = DashSort(column: column, ascending: active ? !ascending : startsAscending)
+        } label: {
+            // The title alone sets the width, so it ends where the numbers
+            // under it end; the sort chevron hangs into the column gap and
+            // never shifts the header.
+            Text(title)
+                .lineLimit(1)
+                .overlay(alignment: .trailing) {
+                    Image(systemName: active && ascending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .opacity(active ? 1 : 0)
+                        .alignmentGuide(.trailing) { $0[.leading] - 3 }
+                }
+                .contentShape(Rectangle())
         }
-        if #available(macOS 27.0, *) {
-            control.role = .tabs
-        }
-        control.setAccessibilityLabel(accessibilityName)
-        return control
-    }
-
-    func updateNSView(_ control: NSSegmentedControl, context: Context) {
-        context.coordinator.parent = self
-        for (index, option) in options.enumerated() where index < control.segmentCount {
-            let label = title(option)
-            if control.label(forSegment: index) != label {
-                control.setLabel(label, forSegment: index)
-                control.invalidateIntrinsicContentSize()
-            }
-        }
-        if control.selectedSegment != selectedIndex {
-            control.selectedSegment = selectedIndex
-        }
-    }
-
-    private var selectedIndex: Int {
-        options.firstIndex(of: selection) ?? 0
-    }
-
-    @MainActor
-    final class Coordinator: NSObject {
-        var parent: SegmentedControl
-
-        init(parent: SegmentedControl) { self.parent = parent }
-
-        @objc func selectionChanged(_ sender: NSSegmentedControl) {
-            guard parent.options.indices.contains(sender.selectedSegment) else { return }
-            parent.selection = parent.options[sender.selectedSegment]
-        }
+        .buttonStyle(.plain)
+        .accessibilityValue(active ? (ascending ? "Ascending" : "Descending") : "")
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
 

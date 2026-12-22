@@ -57,8 +57,7 @@ enum EventIdentity {
                       usage: [String: Any], offset: Int64) -> String {
         // Two token_count events in the same second with identical
         // last_token_usage collide without the byte offset; including it
-        // keeps every turn distinct (ON CONFLICT DO NOTHING would otherwise
-        // silently drop one).
+        // keeps every turn distinct (the insert would otherwise merge them).
         "codex:\(sessionID):\(digest([sessionID, String(timestamp), model ?? "", canonicalJSON(usage), String(offset)]))"
     }
 

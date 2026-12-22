@@ -181,8 +181,8 @@ final class CLIRenewalTests: XCTestCase {
         FileManager.default.createFile(atPath: bad, contents: Data("#!/bin/sh\nexit 3\n".utf8),
                                        attributes: [.posixPermissions: 0o755])
 
-        XCTAssertEqual(GrokCLIRefresher.run(binary: ok), .completed)
-        XCTAssertEqual(GrokCLIRefresher.run(binary: bad), .failed("exit 3"))
+        XCTAssertEqual(CLICommandRenewer.grok.run(binary: ok), .completed)
+        XCTAssertEqual(CLICommandRenewer.grok.run(binary: bad), .failed("exit 3"))
     }
 
     @MainActor

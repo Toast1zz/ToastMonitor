@@ -14,8 +14,6 @@ final class UsagePeriodTests: XCTestCase {
         let config = UsagePeriodConfiguration(mode: .calendar, weekStart: .monday)
         XCTAssertEqual(config.label(for: .week), "Weekly")
         XCTAssertEqual(config.label(for: .month), "Monthly")
-        XCTAssertEqual(config.title(for: .week), "Weekly Usage")
-        XCTAssertEqual(config.title(for: .month), "Monthly Usage")
     }
 
     func testCalendarWeekRespectsMondayOrSunday() {

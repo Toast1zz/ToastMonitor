@@ -128,18 +128,18 @@ final class CommandCodeQuotaTests: XCTestCase {
         XCTAssertEqual(CommandCodeQuotaClient.validate(
             data: Data(), response: httpResponse(status: 401), error: nil),
             .failure(.status(401)))
-        XCTAssertEqual(CommandCodeQuotaClient.message(for: .status(401)),
+        XCTAssertEqual(CommandCodeQuotaClient.serviceError(for: .status(401)).message,
                        "Studio session expired — reconfigure")
-        XCTAssertEqual(CommandCodeQuotaClient.message(for: .status(403)),
+        XCTAssertEqual(CommandCodeQuotaClient.serviceError(for: .status(403)).message,
                        "Studio session expired — reconfigure")
         // 3xx → redirect rejected.
         XCTAssertEqual(CommandCodeQuotaClient.validate(
             data: Data(), response: httpResponse(status: 302), error: nil),
             .failure(.redirect(302)))
-        XCTAssertEqual(CommandCodeQuotaClient.message(for: .redirect(302)),
+        XCTAssertEqual(CommandCodeQuotaClient.serviceError(for: .redirect(302)).message,
                        "Redirect rejected (HTTP 302)")
         // 500 → generic.
-        XCTAssertEqual(CommandCodeQuotaClient.message(for: .status(500)),
+        XCTAssertEqual(CommandCodeQuotaClient.serviceError(for: .status(500)).message,
                        "Command Code billing API HTTP 500")
     }
 }

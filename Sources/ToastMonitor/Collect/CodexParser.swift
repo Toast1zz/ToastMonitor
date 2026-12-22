@@ -73,9 +73,9 @@ enum CodexParser {
         path.hasSuffix(".zst") ? String(path.dropLast(4)) : path
     }
 
-    /// Session id to rebuild during the v7 recount. A stored `sid` wins over
-    /// the rollout filename, so a filename that names a different session is
-    /// not deleted. No usable id means the file is left untouched.
+    /// Session id for a recount or rebuild. A stored `sid` wins over the
+    /// rollout filename, which can name a different session. No usable id
+    /// means the file is not read again.
     static func recountSessionID(path: String, context: String?) -> String? {
         switch recountContextSID(context) {
         case .value(let sid): return sid

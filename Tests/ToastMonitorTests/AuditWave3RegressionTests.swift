@@ -113,21 +113,21 @@ final class AuditWave3RegressionTests: XCTestCase {
     func testOpenCodeGoConnectionStateAndStatusLabels() {
         XCTAssertTrue(AccountConnection.openCodeGo(configured: true, lastSync: 0, error: nil))
         XCTAssertTrue(AccountConnection.openCodeGo(configured: false, lastSync: 0, error: OpenCodeGoClient.apiKeyNeededError))
-        XCTAssertTrue(AccountConnection.openCodeGo(configured: false, lastSync: 0, error: "Keychain locked or access denied"))
+        XCTAssertTrue(AccountConnection.openCodeGo(configured: false, lastSync: 0, error: ServiceError(.keychain, "Keychain locked or access denied")))
         XCTAssertTrue(AccountConnection.openCodeGo(configured: false, lastSync: 120, error: OpenCodeGoClient.notConfiguredError))
         XCTAssertFalse(AccountConnection.openCodeGo(configured: false, lastSync: 0, error: OpenCodeGoClient.notConfiguredError))
         XCTAssertFalse(AccountConnection.openCodeGo(configured: false, lastSync: 0, error: nil))
 
         XCTAssertEqual(AccountConnection.openCodeGoState(configured: false, error: OpenCodeGoClient.apiKeyNeededError), .needsAPIKey)
-        XCTAssertEqual(AccountConnection.openCodeGoState(configured: false, error: "Keychain locked or access denied"), .keychainLocked)
+        XCTAssertEqual(AccountConnection.openCodeGoState(configured: false, error: ServiceError(.keychain, "Keychain locked or access denied")), .keychainLocked)
         XCTAssertEqual(AccountConnection.openCodeGoState(configured: false, error: OpenCodeGoClient.notConfiguredError), .notConfigured)
-        XCTAssertEqual(AccountConnection.openCodeGoState(configured: true, error: "API key rejected (HTTP 401)"), .failed)
+        XCTAssertEqual(AccountConnection.openCodeGoState(configured: true, error: ServiceError("API key rejected (HTTP 401)")), .failed)
 
         XCTAssertEqual(AccountConnection.openCodeGoRowStatus(configured: false, error: OpenCodeGoClient.apiKeyNeededError), "API key needed")
-        XCTAssertEqual(AccountConnection.openCodeGoRowStatus(configured: false, error: "Keychain locked or access denied"), "Keychain locked")
+        XCTAssertEqual(AccountConnection.openCodeGoRowStatus(configured: false, error: ServiceError(.keychain, "Keychain locked or access denied")), "Keychain locked")
         XCTAssertEqual(AccountConnection.openCodeGoRowStatus(configured: false, error: OpenCodeGoClient.notConfiguredError), "Not configured")
         XCTAssertEqual(AccountConnection.openCodeGoSettingsStatus(configured: false, error: OpenCodeGoClient.apiKeyNeededError), "API key needed")
-        XCTAssertEqual(AccountConnection.openCodeGoSettingsStatus(configured: true, error: "API key rejected (HTTP 401)"), "Error")
+        XCTAssertEqual(AccountConnection.openCodeGoSettingsStatus(configured: true, error: ServiceError("API key rejected (HTTP 401)")), "Error")
         XCTAssertEqual(AccountConnection.openCodeGoSettingsStatus(configured: false, error: OpenCodeGoClient.notConfiguredError), "Not connected")
     }
 
@@ -173,7 +173,7 @@ final class AuditWave3RegressionTests: XCTestCase {
         lockedClient.refresh()
         try await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertFalse(lockedClient.configured)
-        XCTAssertEqual(lockedClient.state.error, "Keychain locked or access denied")
+        XCTAssertEqual(lockedClient.state.error?.message, "Keychain locked or access denied")
 
         locked = false
         lockedClient.refresh(force: true)
@@ -209,7 +209,7 @@ final class AuditWave3RegressionTests: XCTestCase {
         for _ in 0..<50 where client.state.error == nil {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        XCTAssertEqual(client.state.error,
+        XCTAssertEqual(client.state.error?.message,
                        "OpenCode Go unavailable: no Go subscription or API key lacks workspace access (HTTP 403)")
     }
 
@@ -239,7 +239,7 @@ final class AuditWave3RegressionTests: XCTestCase {
         for _ in 0..<20 where client.state.error == nil {
             try await Task.sleep(nanoseconds: 30_000_000)
         }
-        XCTAssertEqual(client.state.error, "Keychain locked or access denied",
+        XCTAssertEqual(client.state.error?.message, "Keychain locked or access denied",
                        "subsequent missing legacy item read must not mask locked or-keys")
 
         // Unlock and verify partial failure does not persist truncated snapshot.
@@ -247,10 +247,16 @@ final class AuditWave3RegressionTests: XCTestCase {
         client.finishRefreshForTesting(
             keys: ["sk-first", "sk-second"],
             results: ["sk-first": ["data": ["usage": 10.0, "usage_daily": 1.0, "usage_weekly": 2.0, "usage_monthly": 3.0]]],
-            failures: ["sk-second failed"],
+            failures: [ServiceError("sk-second failed")],
             creditsFailed: false)
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertTrue(db.orCreditUsage(since: 0).isEmpty)
+
+        // Only a refused key asks for a new one; a redirect does not.
+        client.finishRefreshForTesting(keys: ["k"], results: [:], failures: [.redirect(302)])
+        XCTAssertFalse(client.state.authInvalid)
+        client.finishRefreshForTesting(keys: ["k"], results: [:], failures: [.http(401, "HTTP 401")])
+        XCTAssertTrue(client.state.authInvalid)
 
         let results: [String: [String: Any]] = [
             "k-mgmt-a": ["data": ["is_management_key": true]],

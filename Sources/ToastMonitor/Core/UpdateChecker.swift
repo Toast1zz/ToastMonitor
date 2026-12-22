@@ -2,7 +2,8 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Verifies signed update metadata without downloading or executing an update.
+/// Verifies signed update metadata and downloads the artifact it names. Never
+/// opens or executes one: that is `UpdateManager`'s job.
 /// The caller supplies the HTTPS endpoint and the public key shipped by the
 /// release process; this avoids inventing a mutable or unsigned default host.
 enum UpdateChecker {
@@ -189,8 +190,7 @@ enum UpdateChecker {
 
     /// Downloads the signed artifact to a temporary file, streaming and
     /// verifying its SHA-256 without ever opening or executing it. The
-    /// temporary file is left in place for the caller (the installer); callers
-    /// that only verify should remove it (see `verifyArtifact`).
+    /// temporary file is left in place for the caller, which removes it.
     static func downloadArtifact(
         at url: URL,
         sha256 expected: String,
@@ -436,7 +436,7 @@ enum UpdateChecker {
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                         didFinishDownloadingTo location: URL) {
             // The async download API owns the temporary location and returns it
-            // to verifyArtifact; no move is needed here.
+            // to downloadArtifact; no move is needed here.
         }
     }
 }

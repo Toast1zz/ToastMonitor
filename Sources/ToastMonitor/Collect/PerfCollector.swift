@@ -126,29 +126,8 @@ enum PerfCollector {
         return sample
     }
 
-    private final class ISOFormatterCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private let isoFractional: ISO8601DateFormatter = {
-            let f = ISO8601DateFormatter()
-            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            return f
-        }()
-        private let isoBasic: ISO8601DateFormatter = {
-            let f = ISO8601DateFormatter()
-            f.formatOptions = [.withInternetDateTime]
-            return f
-        }()
-
-        func parse(_ s: String) -> Date? {
-            lock.lock(); defer { lock.unlock() }
-            return isoFractional.date(from: s) ?? isoBasic.date(from: s)
-        }
-    }
-
-    private static let isoCache = ISOFormatterCache()
-
     static func parseMillis(_ s: String) -> Int64? {
-        guard let date = isoCache.parse(s) else { return nil }
+        guard let date = ISODate.parse(s) else { return nil }
         return Int64((date.timeIntervalSince1970 * 1000).rounded())
     }
 

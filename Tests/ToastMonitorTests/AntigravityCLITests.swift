@@ -128,7 +128,7 @@ final class AntigravityCLITests: XCTestCase {
             let ssh = args.firstIndex(of: "-e")!
             args.removeSubrange(ssh...(ssh + 1))
             args[args.count - 2] = source + "/"
-            let result = RemoteMirror.runBoundedProcess(executable: "/usr/bin/rsync", arguments: args)
+            let result = BoundedProcess.run(executable: "/usr/bin/rsync", arguments: args, timeout: 30)
             return result?.status == 0 ? nil : "rsync failed: \(result?.stderr ?? "-")"
         }
     }

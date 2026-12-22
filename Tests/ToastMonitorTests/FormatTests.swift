@@ -95,16 +95,4 @@ final class FormatTests: XCTestCase {
         XCTAssertEqual(Format.dayKeyString(20261231), "2026-12-31")
         XCTAssertEqual(Format.dayKeyString(19700101), "1970-01-01")
     }
-
-    // MARK: - countdown
-
-    func testCountdown() {
-        XCTAssertEqual(Format.countdown(0), "resetting soon")
-        XCTAssertEqual(Format.countdown(-5), "resetting soon")
-        XCTAssertEqual(Format.countdown(45), "in 0m", "sub-minute values round down")
-        XCTAssertEqual(Format.countdown(90), "in 1m")
-        XCTAssertEqual(Format.countdown(3_661), "1h 1m")
-        XCTAssertEqual(Format.countdown(86_400), "1d 0h")
-        XCTAssertEqual(Format.countdown(90_061), "1d 1h")
-    }
 }

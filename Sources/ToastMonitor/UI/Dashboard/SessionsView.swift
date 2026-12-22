@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Sessions: everything the collectors saw, searchable and sortable.
@@ -10,8 +11,10 @@ struct SessionsView: View {
         var id: String { rawValue }
     }
 
-    @EnvironmentObject private var app: AppState
-    @Environment(\.dashboardActiveTab) private var activeTab
+    /// Not the whole AppState: this page only needs to know that data changed,
+    /// and observing it redrew the page on every publish, even hidden.
+    private let dataChanges = AppState.shared.$dataRevision.dropFirst()
+    @Environment(\.dashboardTabs) private var tabs
     @State private var rows: [Database.SessionRow] = []
     @State private var dayGroups: [SessionDayGroup] = []
     @State private var loadedQuery = ""
@@ -197,15 +200,15 @@ struct SessionsView: View {
             limit = Self.pageSize
             load()
         }
-        .onChange(of: app.dataRevision) { _ in
+        .onReceive(dataChanges) { _ in
             guard isTabActive else {
                 needsReload = true
                 return
             }
             load()
         }
-        .onChange(of: activeTab) { _ in
-            if isTabActive, needsReload {
+        .onSettled(on: .sessions, in: tabs) {
+            if needsReload {
                 load()
             }
         }
@@ -216,7 +219,7 @@ struct SessionsView: View {
     }
 
     private var isTabActive: Bool {
-        activeTab == nil || activeTab == .sessions
+        tabs.map { $0.active == .sessions } ?? true
     }
 
     /// A pull-down button rather than a pop-up: the pop-up's bezel is the
@@ -352,20 +355,6 @@ struct SessionDayGroup: Identifiable {
     let rows: [Database.SessionRow]
     var id: Date { day }
 
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US")
-        f.dateFormat = "EEE, MMM d"
-        return f
-    }()
-
-    private static let dayWithYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US")
-        f.dateFormat = "EEE, MMM d, yyyy"
-        return f
-    }()
-
     /// Rows arrive newest first, so consecutive rows of one day form a group.
     /// Zero/negative timestamps belong to "Unknown Date", never 1970-01-01.
     static func groups(_ rows: [Database.SessionRow]) -> [SessionDayGroup] {
@@ -381,9 +370,9 @@ struct SessionDayGroup: Identifiable {
             if calendar.isDateInToday(day) { title = "Today" }
             else if calendar.isDateInYesterday(day) { title = "Yesterday" }
             else if calendar.component(.year, from: day) == currentYear {
-                title = dayFormatter.string(from: day)
+                title = Format.dateString(day, format: "EEE, MMM d")
             } else {
-                title = dayWithYearFormatter.string(from: day)
+                title = Format.dateString(day, format: "EEE, MMM d, yyyy")
             }
             out.append(SessionDayGroup(day: day, title: title, rows: current))
         }
@@ -415,20 +404,6 @@ struct SessionRowView: View {
     let action: () -> Void
     @State private var hovering = false
 
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "HH:mm"
-        return f
-    }()
-
-    private static let dateTimeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US")
-        f.dateFormat = "MMM d"
-        return f
-    }()
-
     private var tool: ToolKind? { ToolKind(rawValue: row.tool) }
 
     private var title: String {
@@ -459,7 +434,7 @@ struct SessionRowView: View {
     private var updatedText: String {
         guard row.updated > 0 else { return "—" }
         let date = Date(timeIntervalSince1970: TimeInterval(row.updated))
-        return showDate ? Self.dateTimeFormatter.string(from: date) : Self.timeFormatter.string(from: date)
+        return Format.dateString(date, format: showDate ? "MMM d" : "HH:mm")
     }
 
     var body: some View {

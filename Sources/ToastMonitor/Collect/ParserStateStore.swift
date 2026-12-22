@@ -64,7 +64,6 @@ final class StagedParserStateStore: ParserStateStore {
         let mtime: Int64
         let identity: Int64
         let context: String?
-        let sourceStat: FileScanner.Stat
     }
 
     private struct TotalsUpdate {
@@ -139,8 +138,7 @@ final class StagedParserStateStore: ParserStateStore {
             return false
         }
         scanUpdates[source] = ScanUpdate(source: source, size: size, mtime: mtime,
-                                         identity: identity, context: context,
-                                         sourceStat: current)
+                                         identity: identity, context: context)
         return true
     }
 

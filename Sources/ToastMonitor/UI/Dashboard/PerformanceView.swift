@@ -1,12 +1,15 @@
 import AppKit
 import Charts
+import Combine
 import SwiftUI
 
 /// Performance: per-model output speed and time to first token, as the daily
 /// median of every measured call, one line per model.
 struct PerformanceView: View {
-    @EnvironmentObject var app: AppState
-    @Environment(\.dashboardActiveTab) private var activeTab
+    /// Not the whole AppState: this page only needs to know that data changed,
+    /// and observing it redrew the page on every publish, even hidden.
+    private let dataChanges = AppState.shared.$dataRevision.dropFirst()
+    @Environment(\.dashboardTabs) private var tabs
 
     enum Metric: String, CaseIterable, Identifiable {
         case speed = "Speed"
@@ -49,10 +52,7 @@ struct PerformanceView: View {
         var startsAscending: Bool { self == .firstToken || self == .ttftP90 }
     }
 
-    struct TableSort: Equatable {
-        var column: SortColumn
-        var ascending: Bool
-    }
+    typealias TableSort = DashSort<SortColumn>
 
     struct ModelRow: Equatable, Sendable {
         let model: String
@@ -152,12 +152,12 @@ struct PerformanceView: View {
         }
         .onAppear { load(showSpinner: data == nil) }
         .onChange(of: range) { _ in load(showSpinner: true) }
-        .onChange(of: app.dataRevision) { _ in handleExternalUpdate() }
+        .onReceive(dataChanges) { _ in handleExternalUpdate() }
         .onReceive(NotificationCenter.default.publisher(for: PerfCollector.didUpdate)) { _ in
             handleExternalUpdate()
         }
-        .onChange(of: activeTab) { _ in
-            if isTabActive, needsReload {
+        .onSettled(on: .performance, in: tabs) {
+            if needsReload {
                 load(showSpinner: data == nil)
             }
         }
@@ -210,7 +210,7 @@ struct PerformanceView: View {
     }
 
     private var isTabActive: Bool {
-        activeTab == nil || activeTab == .performance
+        tabs.map { $0.active == .performance } ?? true
     }
 
     private func handleExternalUpdate() {
@@ -279,23 +279,18 @@ struct PerformanceView: View {
     nonisolated static func build(_ rawPoints: [PerfPoint], range: Range, now: Date = Date()) -> PerfData {
         // Group by the name the reader sees, so one model logged under
         // several ids is one line and one table row.
-        var providerByModel: [String: String] = [:]
-        let points = rawPoints.map { raw -> PerfPoint in
-            let provider = ModelProvider.name(for: raw.model)
-            let model = ModelName.display(raw.model)
-            if providerByModel[model] == nil || providerByModel[model] == ModelProvider.other {
-                providerByModel[model] = provider
-            }
-            return PerfPoint(day: raw.day, tool: raw.tool, model: model,
-                             ttftMs: raw.ttftMs, tokensPerSecond: raw.tokensPerSecond,
-                             endToEndTokensPerSecond: raw.endToEndTokensPerSecond)
+        let ranking = ModelRanking.rank(rawPoints.lazy.map { (model: $0.model, value: Int64(1)) })
+        let providerByModel = ranking.providers
+        let points = rawPoints.map { raw in
+            PerfPoint(day: raw.day, tool: raw.tool, model: ModelName.display(raw.model),
+                      ttftMs: raw.ttftMs, tokensPerSecond: raw.tokensPerSecond,
+                      endToEndTokensPerSecond: raw.endToEndTokensPerSecond)
         }
         var callsByProvider: [String: Int] = [:]
         for p in points {
             let provider = providerByModel[p.model] ?? ModelProvider.other
             callsByProvider[provider, default: 0] += 1
         }
-        var callsByModel: [String: Int] = [:]
         var speedByModel: [String: [Double]] = [:]
         var e2eSpeedByModel: [String: [Double]] = [:]
         var ttftByModel: [String: [Double]] = [:]
@@ -303,7 +298,6 @@ struct PerformanceView: View {
         var e2eSpeedByDay: [Int64: [String: [Double]]] = [:]
         var ttftByDay: [Int64: [String: [Double]]] = [:]
         for p in points {
-            callsByModel[p.model, default: 0] += 1
             if let v = p.tokensPerSecond {
                 speedByModel[p.model, default: []].append(v)
                 speedByDay[p.day, default: [:]][p.model, default: []].append(v)
@@ -317,8 +311,7 @@ struct PerformanceView: View {
                 ttftByDay[p.day, default: [:]][p.model, default: []].append(v)
             }
         }
-        let ranked = callsByModel.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.map(\.key)
-        let colors = TMDesign.modelColors(for: ranked, providersByDisplayName: providerByModel)
+        let colors = ranking.colors()
 
         let providers = callsByProvider.sorted { a, b in
             if (a.key == ModelProvider.other) != (b.key == ModelProvider.other) { return b.key == ModelProvider.other }
@@ -341,14 +334,14 @@ struct PerformanceView: View {
 
         return PerfData(
             range: range,
-            rows: ranked.map { model in
+            rows: ranking.ranked.map { model, calls in
                 ModelRow(model: model, provider: providerByModel[model] ?? ModelProvider.other,
                          color: colors[model] ?? TMDesign.accent,
                          tokensPerSecond: PerfStats.median(speedByModel[model] ?? []),
                          endToEndTokensPerSecond: PerfStats.median(e2eSpeedByModel[model] ?? []),
                          ttftMs: PerfStats.median(ttftByModel[model] ?? []),
                          ttftP90Ms: PerfStats.percentile(ttftByModel[model] ?? [], p: 0.90),
-                         calls: callsByModel[model] ?? 0)
+                         calls: Int(calls))
             },
             speedPoints: series(speedByDay),
             endToEndSpeedPoints: series(e2eSpeedByDay),
@@ -358,13 +351,11 @@ struct PerformanceView: View {
             xDomain: first...end)
     }
 
+    /// Noon, so a point sits in the middle of its day.
     nonisolated static func date(fromDayKey key: Int64) -> Date? {
-        var c = DateComponents()
-        c.year = Int(key) / 10_000
-        c.month = (Int(key) / 100) % 100
-        c.day = Int(key % 100)
-        c.hour = 12
-        return Calendar.app.date(from: c)
+        Calendar.app.date(fromDayKey: key).flatMap {
+            Calendar.app.date(bySettingHour: 12, minute: 0, second: 0, of: $0)
+        }
     }
 
     private static func speedText(_ v: Double?) -> String {
@@ -469,7 +460,7 @@ struct PerformanceView: View {
                                             hoveredDay = nil
                                             return
                                         }
-                                        let key = Self.dayKey(for: date)
+                                        let key = Calendar.app.dayKey(for: date)
                                         let next = state.byDay[key] != nil ? key : nil
                                         if hoveredDay != next { hoveredDay = next }
                                     case .ended:
@@ -501,11 +492,6 @@ struct PerformanceView: View {
         }
     }
 
-
-    static func dayKey(for date: Date) -> Int64 {
-        let c = Calendar.app.dateComponents([.year, .month, .day], from: date)
-        return Int64((c.year ?? 0) * 10_000 + (c.month ?? 0) * 100 + (c.day ?? 0))
-    }
 
     private func callout(day: Int64, points: [ChartPoint], colors: [String: Color]) -> some View {
         // Faster is better for speed, sooner is better for first token.
@@ -694,29 +680,7 @@ struct PerformanceView: View {
     }
 
     private func sortHeader(_ title: String, _ column: SortColumn) -> some View {
-        let active = sort?.column == column
-        let ascending = sort?.ascending ?? false
-        return Button {
-            sort = active
-                ? TableSort(column: column, ascending: !ascending)
-                : TableSort(column: column, ascending: column.startsAscending)
-        } label: {
-            // The title alone sets the width, so it ends where the numbers
-            // under it end; the sort chevron hangs into the column gap and
-            // never shifts the header.
-            Text(title)
-                .lineLimit(1)
-                .overlay(alignment: .trailing) {
-                    Image(systemName: active && ascending ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 8, weight: .bold))
-                        .opacity(active ? 1 : 0)
-                        .alignmentGuide(.trailing) { $0[.leading] - 3 }
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityValue(active ? (ascending ? "Ascending" : "Descending") : "")
-        .accessibilityAddTraits(active ? .isSelected : [])
+        DashSortHeader(title: title, column: column, startsAscending: column.startsAscending, sort: $sort)
     }
 
     private func table(_ rows: [ModelRow]) -> some View {
