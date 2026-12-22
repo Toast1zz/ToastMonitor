@@ -1,13 +1,16 @@
 import AppKit
 import Charts
+import Combine
 import SwiftUI
 
 /// Analysis: one control bar (metric, range, grouping), summary figures, a
 /// per-day stacked bar chart and the aggregate table. Charts are Swift Charts,
 /// so axes, grid lines, VoiceOver and Audio Graphs are the system's.
 struct UsageAnalysisView: View {
-    @EnvironmentObject private var app: AppState
-    @Environment(\.dashboardActiveTab) private var activeTab
+    /// Not the whole AppState: this page only needs to know that data changed,
+    /// and observing it redrew the page on every publish, even hidden.
+    private let dataChanges = AppState.shared.$dataRevision.dropFirst()
+    @Environment(\.dashboardTabs) private var tabs
     var readinessChanged: ((Bool) -> Void)? = nil
     enum Range: String, CaseIterable, Identifiable {
         case d7 = "7 Days"
@@ -148,15 +151,15 @@ struct UsageAnalysisView: View {
         .onAppear { load(showSpinner: analysis == nil) }
         .onChange(of: range) { _ in load(showSpinner: true) }
         .onChange(of: grouping) { _ in load(showSpinner: true) }
-        .onChange(of: app.dataRevision) { _ in
+        .onReceive(dataChanges) { _ in
             guard isTabActive else {
                 needsReload = true
                 return
             }
             load(showSpinner: analysis == nil)
         }
-        .onChange(of: activeTab) { _ in
-            if isTabActive, needsReload {
+        .onSettled(on: .analysis, in: tabs) {
+            if needsReload {
                 load(showSpinner: analysis == nil)
             }
         }
@@ -242,7 +245,7 @@ struct UsageAnalysisView: View {
     }
 
     private var isTabActive: Bool {
-        activeTab == nil || activeTab == .analysis
+        tabs.map { $0.active == .analysis } ?? true
     }
 
     private func load(showSpinner: Bool) {

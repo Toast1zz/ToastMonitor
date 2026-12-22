@@ -6,7 +6,7 @@ import SwiftUI
 /// the trailing year.
 struct OverviewView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.dashboardActiveTab) private var activeTab
+    @Environment(\.dashboardTabs) private var tabs
     @EnvironmentObject var app: AppState
     @ObservedObject private var health = SourceHealthHub.shared
     @ObservedObject private var orClient = OpenRouterClient.shared
@@ -61,14 +61,14 @@ struct OverviewView: View {
         // shared one; the client only fetches while a surface is visible.
         .task(id: period) {
             while !Task.isCancelled {
-                if activeTab == nil || activeTab == .overview {
+                if isTabActive {
                     deepseek.loadSpendIfNeeded(for: period, configuration: periodSettings.configuration)
                 }
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: TMNotifications.dashboardVisibility)) { note in
-            guard (note.object as? Bool) == true, activeTab == nil || activeTab == .overview else { return }
+            guard (note.object as? Bool) == true, isTabActive else { return }
             deepseek.loadSpendIfNeeded(for: period, configuration: periodSettings.configuration)
         }
     }
@@ -84,6 +84,10 @@ struct OverviewView: View {
         DashSegmented(selection: $period, options: UsagePeriodSlot.allCases,
                       title: { periodSettings.configuration.label(for: $0) },
                       accessibilityName: "Date range")
+    }
+
+    private var isTabActive: Bool {
+        tabs.map { $0.active == .overview } ?? true
     }
 
     private var usage: UsageQueryService.PeriodUsage { app.usage(period) }

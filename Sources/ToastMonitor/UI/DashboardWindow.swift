@@ -544,29 +544,41 @@ private final class DashboardRootView: NSView {
     }
 }
 
-private struct DashboardActiveTabKey: EnvironmentKey {
-    static let defaultValue: DashboardView.Tab? = nil
+/// Which page is showing. Pages read it when something happens and are told
+/// when they are switched to, but it is deliberately not observable state:
+/// as an environment value it re-evaluated all five pages, hidden charts
+/// included, on every tab click, and that stalled the tab animation.
+@MainActor
+final class DashboardTabs {
+    fileprivate(set) var active: DashboardView.Tab
+    fileprivate let activated = PassthroughSubject<DashboardView.Tab, Never>()
+    fileprivate init(_ active: DashboardView.Tab) { self.active = active }
+}
+
+private struct DashboardTabsKey: EnvironmentKey {
+    static let defaultValue: DashboardTabs? = nil
 }
 
 extension EnvironmentValues {
-    var dashboardActiveTab: DashboardView.Tab? {
-        get { self[DashboardActiveTabKey.self] }
-        set { self[DashboardActiveTabKey.self] = newValue }
+    /// Nil outside the dashboard window, where the only page is always active.
+    var dashboardTabs: DashboardTabs? {
+        get { self[DashboardTabsKey.self] }
+        set { self[DashboardTabsKey.self] = newValue }
     }
 }
 
-@MainActor
-private final class DashboardTabState: ObservableObject {
-    @Published var activeTab: DashboardView.Tab
-    init(_ activeTab: DashboardView.Tab) { self.activeTab = activeTab }
-}
-
-private struct DashboardTabHost<Content: View>: View {
-    @ObservedObject var tabState: DashboardTabState
-    let content: Content
-
-    var body: some View {
-        content.environment(\.dashboardActiveTab, tabState.activeTab)
+extension View {
+    /// Runs `action` once the user has switched to `tab` and the tab
+    /// animation is over, so reloading a chart never competes with it.
+    /// Skipped when the user has already moved on.
+    func onSettled(on tab: DashboardView.Tab, in tabs: DashboardTabs?,
+                   perform action: @escaping @MainActor () -> Void) -> some View {
+        onReceive(tabs?.activated.filter { $0 == tab }.eraseToAnyPublisher()
+                  ?? Empty().eraseToAnyPublisher()) { _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                if tabs?.active == tab { action() }
+            }
+        }
     }
 }
 
@@ -583,7 +595,7 @@ final class DashboardPageController: NSViewController {
     private(set) var analysisReadyForCapture = false
     private let initialTab: DashboardView.Tab
     private(set) var selectedTab: DashboardView.Tab
-    private let tabState: DashboardTabState
+    private let tabs: DashboardTabs
     private var hosts: [DashboardView.Tab: NSViewController] = [:]
     private weak var visibleHost: NSViewController?
     private nonisolated(unsafe) var keyMonitor: Any?
@@ -592,7 +604,7 @@ final class DashboardPageController: NSViewController {
     init(initialTab: DashboardView.Tab) {
         self.initialTab = initialTab
         self.selectedTab = initialTab
-        self.tabState = DashboardTabState(initialTab)
+        self.tabs = DashboardTabs(initialTab)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -642,8 +654,9 @@ final class DashboardPageController: NSViewController {
     func select(_ tab: DashboardView.Tab) {
         guard tab != selectedTab else { return }
         selectedTab = tab
-        tabState.activeTab = tab
+        tabs.active = tab
         show(tab)
+        tabs.activated.send(tab)
         selectionDidChange?(tab)
     }
 
@@ -677,19 +690,20 @@ final class DashboardPageController: NSViewController {
         let page: AnyView
         switch tab {
         case .overview:
-            page = AnyView(DashboardTabHost(tabState: tabState, content: OverviewView().environmentObject(AppState.shared)))
+            page = AnyView(OverviewView())
         case .analysis:
-            page = AnyView(DashboardTabHost(tabState: tabState, content: UsageAnalysisView(readinessChanged: { [weak self] ready in
+            page = AnyView(UsageAnalysisView(readinessChanged: { [weak self] ready in
                 self?.analysisReadyForCapture = ready
-            }).environmentObject(AppState.shared)))
+            }))
         case .performance:
-            page = AnyView(DashboardTabHost(tabState: tabState, content: PerformanceView().environmentObject(AppState.shared)))
+            page = AnyView(PerformanceView())
         case .plans:
-            page = AnyView(DashboardTabHost(tabState: tabState, content: PlansView().environmentObject(AppState.shared)))
+            page = AnyView(PlansView())
         case .sessions:
-            page = AnyView(DashboardTabHost(tabState: tabState, content: SessionsView().environmentObject(AppState.shared)))
+            page = AnyView(SessionsView())
         }
-        let host = NSHostingController(rootView: page)
+        let host = NSHostingController(rootView: page.environmentObject(AppState.shared)
+            .environment(\.dashboardTabs, tabs))
         // The window owns its size; a page's ideal size must not resize it.
         host.sizingOptions = []
         hosts[tab] = host

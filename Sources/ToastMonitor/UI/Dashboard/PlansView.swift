@@ -6,7 +6,7 @@ import SwiftUI
 /// Quotas list scrolls internally only when many accounts are connected.
 struct PlansView: View {
     @EnvironmentObject var app: AppState
-    @Environment(\.dashboardActiveTab) private var activeTab
+    @Environment(\.dashboardTabs) private var tabs
     @ObservedObject private var claudeQuota = ClaudeQuotaClient.shared
     @ObservedObject private var codexQuota = CodexQuotaClient.shared
     @ObservedObject private var goClient = OpenCodeGoClient.shared
@@ -42,7 +42,7 @@ struct PlansView: View {
     private var antigravityConnected: Bool { AccountConnection.antigravity }
 
     private var isTabActive: Bool {
-        activeTab == nil || activeTab == .plans
+        tabs.map { $0.active == .plans } ?? true
     }
 
     private var quotaModeBinding: Binding<QuotaMode> {
@@ -128,11 +128,9 @@ struct PlansView: View {
             guard isTabActive else { return }
             now = tick
         }
-        .onChange(of: activeTab) { _ in
-            if isTabActive {
-                now = Date()
-                deepseek.loadSpendIfNeeded(for: .today, configuration: UsagePeriodSettings.shared.configuration)
-            }
+        .onSettled(on: .plans, in: tabs) {
+            now = Date()
+            deepseek.loadSpendIfNeeded(for: .today, configuration: UsagePeriodSettings.shared.configuration)
         }
         .onReceive(NotificationCenter.default.publisher(for: TMNotifications.dashboardVisibility)) { note in
             guard (note.object as? Bool) == true, isTabActive else { return }

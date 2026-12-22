@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Sessions: everything the collectors saw, searchable and sortable.
@@ -10,8 +11,10 @@ struct SessionsView: View {
         var id: String { rawValue }
     }
 
-    @EnvironmentObject private var app: AppState
-    @Environment(\.dashboardActiveTab) private var activeTab
+    /// Not the whole AppState: this page only needs to know that data changed,
+    /// and observing it redrew the page on every publish, even hidden.
+    private let dataChanges = AppState.shared.$dataRevision.dropFirst()
+    @Environment(\.dashboardTabs) private var tabs
     @State private var rows: [Database.SessionRow] = []
     @State private var dayGroups: [SessionDayGroup] = []
     @State private var loadedQuery = ""
@@ -197,15 +200,15 @@ struct SessionsView: View {
             limit = Self.pageSize
             load()
         }
-        .onChange(of: app.dataRevision) { _ in
+        .onReceive(dataChanges) { _ in
             guard isTabActive else {
                 needsReload = true
                 return
             }
             load()
         }
-        .onChange(of: activeTab) { _ in
-            if isTabActive, needsReload {
+        .onSettled(on: .sessions, in: tabs) {
+            if needsReload {
                 load()
             }
         }
@@ -216,7 +219,7 @@ struct SessionsView: View {
     }
 
     private var isTabActive: Bool {
-        activeTab == nil || activeTab == .sessions
+        tabs.map { $0.active == .sessions } ?? true
     }
 
     /// A pull-down button rather than a pop-up: the pop-up's bezel is the

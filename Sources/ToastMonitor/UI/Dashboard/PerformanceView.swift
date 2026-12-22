@@ -1,12 +1,15 @@
 import AppKit
 import Charts
+import Combine
 import SwiftUI
 
 /// Performance: per-model output speed and time to first token, as the daily
 /// median of every measured call, one line per model.
 struct PerformanceView: View {
-    @EnvironmentObject var app: AppState
-    @Environment(\.dashboardActiveTab) private var activeTab
+    /// Not the whole AppState: this page only needs to know that data changed,
+    /// and observing it redrew the page on every publish, even hidden.
+    private let dataChanges = AppState.shared.$dataRevision.dropFirst()
+    @Environment(\.dashboardTabs) private var tabs
 
     enum Metric: String, CaseIterable, Identifiable {
         case speed = "Speed"
@@ -149,12 +152,12 @@ struct PerformanceView: View {
         }
         .onAppear { load(showSpinner: data == nil) }
         .onChange(of: range) { _ in load(showSpinner: true) }
-        .onChange(of: app.dataRevision) { _ in handleExternalUpdate() }
+        .onReceive(dataChanges) { _ in handleExternalUpdate() }
         .onReceive(NotificationCenter.default.publisher(for: PerfCollector.didUpdate)) { _ in
             handleExternalUpdate()
         }
-        .onChange(of: activeTab) { _ in
-            if isTabActive, needsReload {
+        .onSettled(on: .performance, in: tabs) {
+            if needsReload {
                 load(showSpinner: data == nil)
             }
         }
@@ -207,7 +210,7 @@ struct PerformanceView: View {
     }
 
     private var isTabActive: Bool {
-        activeTab == nil || activeTab == .performance
+        tabs.map { $0.active == .performance } ?? true
     }
 
     private func handleExternalUpdate() {
