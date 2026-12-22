@@ -56,6 +56,18 @@ final class CodexBillingModeCoordinator {
     }
 }
 
+/// The trailing text of an account's row; red when it needs attention.
+private struct AccountStatus {
+    let text: String
+    let failed: Bool
+
+    init(_ text: String, failed: Bool = false) {
+        self.text = text
+        self.failed = failed
+    }
+
+    static let error = AccountStatus("Error", failed: true)
+}
 
 /// Which quota/balance accounts show a row in the popover. One store behind
 /// both Settings › Appearance and Settings › Accounts, so the two
@@ -270,7 +282,7 @@ struct AccountsSettingsSection: View {
     // MARK: - Rows
 
     private func account<Content: View>(_ key: String, _ title: String, symbol: String, color: Color,
-                                        status: String,
+                                        status: AccountStatus,
                                         @ViewBuilder content: () -> Content) -> some View {
         let content = content()
         return DisclosureGroup(isExpanded: Binding(
@@ -289,8 +301,8 @@ struct AccountsSettingsSection: View {
             Toggle("Show in popover", isOn: visibility(key))
         } label: {
             LabeledContent {
-                Text(status)
-                    .foregroundStyle(status == "Error" || status == "Sign-in expired" ? TMDesign.danger : .secondary)
+                Text(status.text)
+                    .foregroundStyle(status.failed ? TMDesign.danger : .secondary)
             } label: {
                 HStack(spacing: 8) {
                     // Decorative: the system would read its symbol name, such
@@ -304,7 +316,7 @@ struct AccountsSettingsSection: View {
             }
         }
         .accessibilityLabel(title)
-        .accessibilityValue(status)
+        .accessibilityValue(status.text)
     }
 
     private func credentials(configured: Bool,
@@ -335,54 +347,57 @@ struct AccountsSettingsSection: View {
         )
     }
 
-    private var claudeStatus: String {
-        guard claudeQuota.enabled else { return "Not connected" }
-        if claudeQuota.state.error != nil { return "Error" }
-        return claudeQuota.state.configured || claudeQuota.state.lastSync > 0 ? "Connected" : "Not signed in"
+    private var claudeStatus: AccountStatus {
+        guard claudeQuota.enabled else { return AccountStatus("Not connected") }
+        if claudeQuota.state.error != nil { return .error }
+        return AccountStatus(claudeQuota.state.configured || claudeQuota.state.lastSync > 0 ? "Connected" : "Not signed in")
     }
 
-    private var goStatus: String {
-        AccountConnection.openCodeGoSettingsStatus(configured: goClient.configured, error: goClient.state.error)
+    private var goStatus: AccountStatus {
+        let state = AccountConnection.openCodeGoState(configured: goClient.configured, error: goClient.state.error)
+        return AccountStatus(AccountConnection.openCodeGoSettingsStatus(configured: goClient.configured,
+                                                                        error: goClient.state.error),
+                             failed: state == .failed || state == .keychainLocked)
     }
 
-    private var codexStatus: String {
-        guard codexQuota.enabled else { return "Not connected" }
-        if codexQuota.state.error != nil { return "Error" }
-        return codexQuota.state.lastSync > 0 ? "Connected" : "Not connected"
+    private var codexStatus: AccountStatus {
+        guard codexQuota.enabled else { return AccountStatus("Not connected") }
+        if codexQuota.state.error != nil { return .error }
+        return AccountStatus(codexQuota.state.lastSync > 0 ? "Connected" : "Not connected")
     }
 
-    private var ccStatus: String {
-        if let err = ccQuota.state.error, err != "Not configured" { return "Error" }
-        guard ccQuota.state.configured else { return "Not connected" }
-        return ccQuota.state.planName ?? "Connected"
+    private var ccStatus: AccountStatus {
+        if let error = ccQuota.state.error, error.kind != .notConfigured { return .error }
+        guard ccQuota.state.configured else { return AccountStatus("Not connected") }
+        return AccountStatus(ccQuota.state.planName ?? "Connected")
     }
 
-    private var routerStatus: String {
-        guard orClient.hasKey else { return "Not connected" }
-        if orClient.state.authInvalid || orClient.state.error != nil { return "Error" }
-        return keyCountText
+    private var routerStatus: AccountStatus {
+        guard orClient.hasKey else { return AccountStatus("Not connected") }
+        if orClient.state.authInvalid || orClient.state.error != nil { return .error }
+        return AccountStatus(keyCountText)
     }
 
-    private var deepseekStatus: String {
-        guard let kind = deepseek.state.kind else { return "Not connected" }
-        if deepseek.state.expired { return "Sign-in expired" }
-        if deepseek.state.balanceError != nil { return "Error" }
-        return kind == .platform ? "Platform account" : "API key"
+    private var deepseekStatus: AccountStatus {
+        guard let kind = deepseek.state.kind else { return AccountStatus("Not connected") }
+        if deepseek.state.expired { return AccountStatus("Sign-in expired", failed: true) }
+        if deepseek.state.balanceError != nil { return .error }
+        return AccountStatus(kind == .platform ? "Platform account" : "API key")
     }
 
-    private var grokStatus: String {
-        guard grokQuota.enabled else { return "Not connected" }
+    private var grokStatus: AccountStatus {
+        guard grokQuota.enabled else { return AccountStatus("Not connected") }
         let state = grokQuota.state
-        if state.error != nil && state.configured { return "Error" }
-        guard state.configured else { return "Not signed in" }
-        return GrokQuotaClient.plan(subscriptions: app.subscriptions, apiPlan: state.planName) ?? "Connected"
+        if state.error != nil && state.configured { return .error }
+        guard state.configured else { return AccountStatus("Not signed in") }
+        return AccountStatus(GrokQuotaClient.plan(subscriptions: app.subscriptions, apiPlan: state.planName) ?? "Connected")
     }
 
-    private var antigravityStatus: String {
-        guard antigravity.enabled else { return "Not connected" }
+    private var antigravityStatus: AccountStatus {
+        guard antigravity.enabled else { return AccountStatus("Not connected") }
         let state = antigravity.state
-        guard state.configured || state.lastSync > 0 else { return "Not connected" }
-        return AntigravityQuotaClient.plan(subscriptions: app.subscriptions, apiPlan: state.planName) ?? "Connected"
+        guard state.configured || state.lastSync > 0 else { return AccountStatus("Not connected") }
+        return AccountStatus(AntigravityQuotaClient.plan(subscriptions: app.subscriptions, apiPlan: state.planName) ?? "Connected")
     }
 
     private var keyCountText: String {
@@ -513,7 +528,7 @@ struct AccountsSettingsSection: View {
                 showGoForm = false
                 message["go"] = ("Credentials saved", false)
             } else {
-                message["go"] = (goClient.state.error ?? "Save failed (Keychain unavailable)", true)
+                message["go"] = (goClient.state.error?.message ?? "Save failed (Keychain unavailable)", true)
             }
         }
     }
@@ -530,7 +545,7 @@ struct AccountsSettingsSection: View {
                 showORForm = false
                 message["router"] = ("Key saved", false)
             } else {
-                message["router"] = (orClient.state.error ?? "Save failed (Keychain unavailable)", true)
+                message["router"] = (orClient.state.error?.message ?? "Save failed (Keychain unavailable)", true)
             }
         }
     }
@@ -546,7 +561,7 @@ struct AccountsSettingsSection: View {
                 showCCForm = false
                 message["cc"] = ("Session saved", false)
             } else {
-                message["cc"] = (ccQuota.state.error ?? "Save failed (Keychain unavailable)", true)
+                message["cc"] = (ccQuota.state.error?.message ?? "Save failed (Keychain unavailable)", true)
             }
         }
     }
@@ -575,7 +590,7 @@ struct AccountsSettingsSection: View {
                 if await goClient.clearAsync() {
                     message["go"] = ("Credentials cleared", false)
                 } else {
-                    message["go"] = (goClient.state.error ?? "Keychain delete failed", true)
+                    message["go"] = (goClient.state.error?.message ?? "Keychain delete failed", true)
                 }
             case .openRouter:
                 guard !busyKeys.contains("router") else { return }
@@ -584,7 +599,7 @@ struct AccountsSettingsSection: View {
                 if await orClient.setKeyAsync(nil) {
                     message["router"] = ("Keys cleared", false)
                 } else {
-                    message["router"] = (orClient.state.error ?? "Keychain delete failed", true)
+                    message["router"] = (orClient.state.error?.message ?? "Keychain delete failed", true)
                 }
             case .commandCode:
                 guard !busyKeys.contains("cc") else { return }
@@ -593,7 +608,7 @@ struct AccountsSettingsSection: View {
                 if await ccQuota.clearAsync() {
                     message["cc"] = ("Session cleared", false)
                 } else {
-                    message["cc"] = (ccQuota.state.error ?? "Keychain delete failed", true)
+                    message["cc"] = (ccQuota.state.error?.message ?? "Keychain delete failed", true)
                 }
             }
         }

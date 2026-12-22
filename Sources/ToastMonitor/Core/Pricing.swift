@@ -84,9 +84,6 @@ enum Pricing {
         ("claude-sonnet-4-5", ModelPrice(input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75)),
         ("claude-sonnet-4", ModelPrice(input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75)),
         ("claude-3-7-sonnet", ModelPrice(input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75)),
-        // Dashed variants: "claude-3-5-haiku" does NOT contain "claude-3.5"
-        // or "claude-3-haiku" — without these entries it would fall to the
-        // catch-all claude rate (3/15), pricing haiku ~12x too high.
         ("claude-3-5-haiku", ModelPrice(input: 0.8, output: 4, cacheRead: 0.08, cacheWrite: 1)),
         ("claude-3-5-opus", ModelPrice(input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75)),
         ("claude-3-5-sonnet", ModelPrice(input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75)),
@@ -270,18 +267,18 @@ enum Pricing {
 
     /// Longest matching pattern. Claude keeps its dated-snapshot rule so
     /// `claude-sonnet-4-9` does not inherit `claude-sonnet-4`. Every other
-    /// family matches a prefix only at a `-` or `.` boundary, never as a
+    /// family matches a prefix only at a `-`, `:` or `@` boundary, never as a
     /// substring (`gpt-5` must not price `gpt-5-mini`).
     static func price(for model: String) -> ModelPrice? {
         let lowered = model.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let rawLeaf = lowered.split(separator: "/").last.map(String.init) ?? lowered
         let leaf = stripRouterSuffix(rawLeaf)
-        var best: (pattern: String, length: Int, price: ModelPrice)?
+        var best: (length: Int, price: ModelPrice)?
         let candidate = dashed(leaf)
         for entry in dashedTable {
             guard matches(candidate, pattern: entry.pattern) else { continue }
             if best == nil || entry.pattern.count > best!.length {
-                best = (entry.pattern, entry.pattern.count, entry.price)
+                best = (entry.pattern.count, entry.price)
             }
         }
         return best?.price

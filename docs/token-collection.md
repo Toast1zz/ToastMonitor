@@ -96,9 +96,9 @@ Reads the local files/SQLite directly. The loop runs every 1s while the panel is
 ### Remote VPS feed (optional, per-tool switch)
 
 - The VPS exporter is deployed by the user and produces `usage.json`; the app only requests addresses explicitly configured in Sources & Settings. HTTPS is allowed. Plain HTTP is limited to loopback (`127.0.0.0/8`, `::1`, `localhost`), RFC1918 private LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), IPv6 ULA (`fc00::/7`), and the Tailscale CGNAT range `100.64.0.0/10` (strict dotted-quad validation; no personal IPs or default remote hosts are baked in).
-- The app polls incrementally every 15s while visible (stopped in background); the cursor is a **per-tool watermark** (`remote_watermark_<tool>` = `ts:eventID`; same-second events ordered by eventID).
-- Row semantics differ per tool (see table above): claude/codex insert per-event rows; opencode/hermes run deltas over cumulative rows — delta baselines are idempotent, so watermarks cannot corrupt them.
-- Rows from unknown tools are rejected; watermark, turns and baselines commit in one transaction — nothing advances on failure.
+- The app polls incrementally every 15s while visible (stopped in background). The feed is read whole each time; the event id decides what is new, so a late row still counts.
+- Row semantics differ per tool (see table above): claude/codex insert per-event rows; opencode/hermes run deltas over cumulative rows — delta baselines are idempotent.
+- Rows from unknown tools are rejected; turns and baselines commit in one transaction — nothing advances on failure.
 - **Switching sources**: `src_<tool> = local/remote` takes effect immediately. Both OpenCode (`opencode|<id>`) and Hermes (`hm_d|...` via `HermesUsageBaseline`) use unified shared baseline keys between local and remote scans, so switching sources never double-counts or replays historical totals.
 
 ---

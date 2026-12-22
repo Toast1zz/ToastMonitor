@@ -43,7 +43,7 @@ final class OpenRouterClient: ObservableObject {
         var keys: [KeyInfo] = []
         var lastOK: Int64 = 0
         var authInvalid = false
-        var error: String?
+        var error: ServiceError?
         var isLoading = false
     }
 
@@ -114,11 +114,12 @@ final class OpenRouterClient: ObservableObject {
             _ = database.setSetting(key, value)
         }
     }
+    /// Waits for queued settings writes, before a command-line run exits.
+    func flushSettings() { Self.settingsQueue.sync {} }
+
     /// `nil` means the login Keychain has not been read yet. Once loaded,
     /// foreground refreshes reuse this in-memory copy and never call Security
     /// framework from the UI thread.
-    func flushSettings() { Self.settingsQueue.sync {} }
-
     private var cachedKeys: [String]?
     private var keychainLocked = false
     private var backoff = RefreshBackoff()
@@ -127,8 +128,6 @@ final class OpenRouterClient: ObservableObject {
     /// manual setKey cannot fire overlapping request batches.
     private var refreshInFlight = false
 
-    /// Background polling continues at a slower cadence; foregrounding
-    /// restores the existing cadence and refreshes immediately.
     init(configuration: URLSessionConfiguration? = nil, database: Database = .shared) {
         self.database = database
         let cfg = configuration ?? URLSessionConfiguration.ephemeral
@@ -161,7 +160,7 @@ final class OpenRouterClient: ObservableObject {
                let raw = try? JSONSerialization.jsonObject(with: data) as? [String] {
                 keys = raw
             } else {
-                // Bare key format (--set-or-key stores the raw string);
+                // Bare key format (--provision-or-key stores the raw string);
                 // upgrade it to the array format in place — once.
                 keys = [kc]
                 needsUpgrade = true
@@ -260,15 +259,15 @@ final class OpenRouterClient: ObservableObject {
     func setKey(_ key: String?) -> Bool {
         if let key {
             guard let normalized = Self.normalizedKeys([key]).first else {
-                state.error = "Invalid API key"
+                state.error = ServiceError("Invalid API key")
                 return false
             }
             let saved = Self.saveKeys([normalized], database: database, allowPrompt: true)
             guard saved.ok else {
                 keychainLocked = saved.locked
                 state.error = saved.locked
-                    ? "Keychain locked or access denied; API key was not saved"
-                    : "Keychain write failed — API key not saved"
+                    ? ServiceError(.keychain, "Keychain locked or access denied; API key was not saved")
+                    : ServiceError(.keychain, "Keychain write failed — API key not saved")
                 return false
             }
             applySetKeySuccess(normalized)
@@ -277,7 +276,7 @@ final class OpenRouterClient: ObservableObject {
             invalidateInFlight()
             let deleted = Self.deleteAllKeychainKeys()
             guard deleted else {
-                state.error = "Keychain delete failed — API key still stored"
+                state.error = ServiceError(.keychain, "Keychain delete failed — API key still stored")
                 return false
             }
             applyClearKeySuccess()
@@ -290,7 +289,7 @@ final class OpenRouterClient: ObservableObject {
         let database = self.database
         if let key {
             guard let normalized = Self.normalizedKeys([key]).first else {
-                state.error = "Invalid API key"
+                state.error = ServiceError("Invalid API key")
                 return false
             }
             let saved = await Task.detached(priority: .userInitiated) {
@@ -299,8 +298,8 @@ final class OpenRouterClient: ObservableObject {
             guard saved.ok else {
                 keychainLocked = saved.locked
                 state.error = saved.locked
-                    ? "Keychain locked or access denied; API key was not saved"
-                    : "Keychain write failed — API key not saved"
+                    ? ServiceError(.keychain, "Keychain locked or access denied; API key was not saved")
+                    : ServiceError(.keychain, "Keychain write failed — API key not saved")
                 return false
             }
             applySetKeySuccess(normalized)
@@ -311,7 +310,7 @@ final class OpenRouterClient: ObservableObject {
                 Self.deleteAllKeychainKeys()
             }.value
             guard deleted else {
-                state.error = "Keychain delete failed — API key still stored"
+                state.error = ServiceError(.keychain, "Keychain delete failed — API key still stored")
                 return false
             }
             applyClearKeySuccess()
@@ -342,7 +341,7 @@ final class OpenRouterClient: ObservableObject {
         keychainLocked = false
         hasKey = false
         var cleared = State()
-        cleared.error = "API key not configured"
+        cleared.error = ServiceError(.notConfigured, "API key not configured")
         state = cleared
         beginSeriesAndRefresh()
     }
@@ -363,27 +362,6 @@ final class OpenRouterClient: ObservableObject {
 
     /// Append a key for multi-key usage aggregation.
     @discardableResult
-    func addKey(_ key: String) -> Bool {
-        guard let normalized = Self.normalizedKeys([key]).first else { return false }
-        var keys = cachedKeys ?? Self.loadStoredKeys(database: database, legacyCleanupFlag: legacyCleanupFlag).keys
-        guard keys.count < Self.maxKeyCount else {
-            state.error = "API key count limit reached"
-            return false
-        }
-        keys.append(normalized)
-        let saved = Self.saveKeys(keys, database: database, allowPrompt: true)
-        guard saved.ok else {
-            keychainLocked = saved.locked
-            state.error = saved.locked
-                ? "Keychain locked or access denied; API key was not saved"
-                : "Keychain write failed — API key not saved"
-            return false
-        }
-        applyAddKeySuccess(keys)
-        return true
-    }
-
-    @discardableResult
     func addKeyAsync(_ key: String) async -> Bool {
         guard let normalized = Self.normalizedKeys([key]).first else { return false }
         let existingCached = cachedKeys
@@ -399,14 +377,14 @@ final class OpenRouterClient: ObservableObject {
             return (saved.ok, saved.locked, false, keys)
         }.value
         guard !result.limitReached else {
-            state.error = "API key count limit reached"
+            state.error = ServiceError("API key count limit reached")
             return false
         }
         guard result.ok else {
             keychainLocked = result.locked
             state.error = result.locked
-                ? "Keychain locked or access denied; API key was not saved"
-                : "Keychain write failed — API key not saved"
+                ? ServiceError(.keychain, "Keychain locked or access denied; API key was not saved")
+                : ServiceError(.keychain, "Keychain write failed — API key not saved")
             return false
         }
         applyAddKeySuccess(result.finalKeys)
@@ -421,12 +399,6 @@ final class OpenRouterClient: ObservableObject {
         writeSettingAsync("or_auth_invalid", nil)
         invalidateInFlight()
         refresh()
-    }
-
-    /// Provisioning path for headless/SSH setups.
-    @discardableResult
-    func provisionKey(_ key: String) -> Bool {
-        return setKey(key)
     }
 
     private func invalidateInFlight() {
@@ -460,7 +432,7 @@ final class OpenRouterClient: ObservableObject {
         guard !isDemo else { return }
         if force { backoff.allowNow() }
         guard !keyLoadInFlight else {
-            // A setKey/addKey/foreground refresh arrived while the keychain
+            // A key change or foreground refresh arrived while the keychain
             // read is pending; remember it so the load completion re-runs us
             // with fresh keys instead of dropping the request.
             pendingKeyRefresh = true
@@ -510,8 +482,8 @@ final class OpenRouterClient: ObservableObject {
             refreshInFlight = false
             var cleared = State()
             cleared.error = keychainLocked
-                ? "Keychain locked or access denied"
-                : "API key not configured"
+                ? ServiceError(.keychain, "Keychain locked or access denied")
+                : ServiceError(.notConfigured, "API key not configured")
             state = cleared
             return
         }
@@ -521,7 +493,7 @@ final class OpenRouterClient: ObservableObject {
 
         let group = DispatchGroup()
         var results: [String: [String: Any]] = [:]
-        var failures: [String] = []
+        var failures: [ServiceError] = []
 
         // Non-blocking concurrency cap on the main queue: at most 6 requests are
         // in flight at once, and each completion starts the next key before
@@ -575,12 +547,12 @@ final class OpenRouterClient: ObservableObject {
                             self.state.accountBalance = max(total - used, 0)
                         }
                     } else if let err {
-                        if !err.contains("(401)") && !err.contains("(403)") {
-                            failures.append("Account credits: \(err)")
+                        if err.kind != .rejected {
+                            failures.append(err.prefixed("Account credits: "))
                             creditsFailed = true
                         }
                     } else {
-                        failures.append("Account credits response missing data")
+                        failures.append(ServiceError("Account credits response missing data"))
                         creditsFailed = true
                     }
                     accountGroup.leave()
@@ -605,11 +577,11 @@ final class OpenRouterClient: ObservableObject {
                         }
                         self.state.keyCount = self.state.keys.count
                     } else if let err {
-                        if !err.contains("(401)") && !err.contains("(403)") {
-                            failures.append("Management keys: \(err)")
+                        if err.kind != .rejected {
+                            failures.append(err.prefixed("Management keys: "))
                         }
                     } else {
-                        failures.append("Management key response missing data")
+                        failures.append(ServiceError("Management key response missing data"))
                     }
                     accountGroup.leave()
                 }
@@ -626,21 +598,21 @@ final class OpenRouterClient: ObservableObject {
     }
 
     func finishRefreshForTesting(keys: [String], results: [String: [String: Any]],
-                                 failures: [String] = [], creditsFailed: Bool = false) {
+                                 failures: [ServiceError] = [], creditsFailed: Bool = false) {
         finishRefresh(keys: keys, results: results, failures: failures, creditsFailed: creditsFailed)
     }
 
     /// Aggregates the /api/v1/key results into state (admin fields were
     /// already populated by the credits/keys calls, if any).
     private func finishRefresh(keys: [String], results: [String: [String: Any]],
-                               failures: [String], creditsFailed: Bool) {
+                               failures: [ServiceError], creditsFailed: Bool) {
         refreshInFlight = false
         // Backoff: total failure or explicit 429/5xx backs off the next
         // batch; partial success resets so transient single-key errors don't
         // stall the account view.
-        let rateLimited = failures.contains { $0.contains("429") || $0.contains("HTTP 5") }
+        let rateLimited = failures.contains { $0.kind == .rateLimited || $0.kind == .server }
         let authInvalid = results.isEmpty && !failures.isEmpty
-            && failures.allSatisfy { $0.contains("(401)") || $0.contains("(403)") }
+            && failures.allSatisfy { $0.kind == .rejected }
         state.authInvalid = authInvalid
         writeSettingAsync("or_auth_invalid", authInvalid ? "1" : nil)
         if results.isEmpty || rateLimited {
@@ -652,7 +624,7 @@ final class OpenRouterClient: ObservableObject {
         }
         state.isLoading = false
         if results.isEmpty {
-            state.error = failures.first ?? "Query failed"
+            state.error = failures.first ?? ServiceError("Query failed")
             return
         }
         var usage: Double = 0, daily: Double = 0, weekly: Double = 0, monthly: Double = 0
@@ -691,13 +663,14 @@ final class OpenRouterClient: ObservableObject {
             }
             if (data["is_free_tier"] as? NSNumber)?.boolValue == true { freeTier = true }
         }
+        var problems = failures
         if invalidKeyResponses > 0 {
-            var f = failures
-            f.append("\(invalidKeyResponses) key response(s) missing usage data")
-            state.error = f.isEmpty ? nil : "Partial fetch failed: \(f.prefix(2).joined(separator: ", "))"
-        } else {
-            state.error = failures.isEmpty ? nil : "Partial fetch failed: \(failures.prefix(2).joined(separator: ", "))"
+            problems.append(ServiceError("\(invalidKeyResponses) key response(s) missing usage data"))
         }
+        let shown = problems.prefix(2)
+        state.error = shown.isEmpty ? nil : ServiceError(
+            shown.first { $0.kind != .other }?.kind ?? .other,
+            "Partial fetch failed: \(shown.map(\.message).joined(separator: ", "))")
         state.usage = usage
         state.usageDaily = daily
         state.usageWeekly = weekly
@@ -733,7 +706,7 @@ final class OpenRouterClient: ObservableObject {
     }
 
     /// `{"error":{"message":"..."}}` from an error response, bounded and
-    /// stripped of control characters so it is safe to show in a tooltip.
+    /// stripped of control characters so it is safe to show.
     nonisolated static func serverErrorMessage(_ data: Data?) -> String? {
         guard let data, data.count <= 4_096,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -745,9 +718,9 @@ final class OpenRouterClient: ObservableObject {
     }
 
     private func fetch(_ path: String, key: String,
-                       completion: @escaping ([String: Any]?, String?) -> Void) {
+                       completion: @escaping ([String: Any]?, ServiceError?) -> Void) {
         guard let url = URL(string: "https://openrouter.ai\(path)") else {
-            completion(nil, "Invalid URL")
+            completion(nil, ServiceError("Invalid URL"))
             return
         }
         var req = URLRequest(url: url)
@@ -756,49 +729,48 @@ final class OpenRouterClient: ObservableObject {
         redirectBlocker.boundedDataTask(in: session, request: req,
                                         maxBytes: 10_000_000) { data, resp, err in
             if let err {
-                DispatchQueue.main.async { completion(nil, err.localizedDescription) }
+                DispatchQueue.main.async { completion(nil, .transport(err)) }
                 return
             }
             guard let http = resp as? HTTPURLResponse else {
-                DispatchQueue.main.async { completion(nil, "No HTTP response") }
+                DispatchQueue.main.async { completion(nil, .noResponse) }
                 return
             }
             if (300..<400).contains(http.statusCode) {
-                DispatchQueue.main.async { completion(nil, "Redirect rejected (HTTP \(http.statusCode))") }
+                DispatchQueue.main.async { completion(nil, .redirect(http.statusCode)) }
                 return
             }
             if http.statusCode == 401 {
                 // OpenRouter explains *why* (e.g. "User not found." once the
-                // key or its account is deleted); keep that for the tooltip.
+                // key or its account is deleted); keep that for the explanation.
                 let reason = Self.serverErrorMessage(data).map { " — \($0)" } ?? ""
-                DispatchQueue.main.async { completion(nil, "Invalid or unauthorized key (401)\(reason)") }
+                DispatchQueue.main.async { completion(nil, ServiceError(.rejected, "Invalid or unauthorized key (401)\(reason)")) }
                 return
             }
             if http.statusCode == 403 {
-                DispatchQueue.main.async { completion(nil, "Insufficient permission (403) — this key cannot query") }
+                DispatchQueue.main.async { completion(nil, ServiceError(.rejected, "Insufficient permission (403) — this key cannot query")) }
                 return
             }
             if http.statusCode == 429 {
-                DispatchQueue.main.async { completion(nil, "Too many requests (429)") }
+                DispatchQueue.main.async { completion(nil, ServiceError(.rateLimited, "Too many requests (429)")) }
                 return
             }
             guard (200..<300).contains(http.statusCode) else {
-                DispatchQueue.main.async { completion(nil, "HTTP \(http.statusCode)") }
+                DispatchQueue.main.async { completion(nil, .http(http.statusCode, "HTTP \(http.statusCode)")) }
                 return
             }
-            // Reject oversized responses from the header before buffering.
             if http.expectedContentLength > 10_000_000 {
-                DispatchQueue.main.async { completion(nil, "Response too large (>10MB)") }
+                DispatchQueue.main.async { completion(nil, ServiceError("Response too large (>10MB)")) }
                 return
             }
             if let mime = http.mimeType,
                !mime.contains("json") && !mime.contains("text") {
-                DispatchQueue.main.async { completion(nil, "Non-JSON response (\(mime))") }
+                DispatchQueue.main.async { completion(nil, ServiceError("Non-JSON response (\(mime))")) }
                 return
             }
             guard let data, data.count < 10_000_000,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                DispatchQueue.main.async { completion(nil, "Failed to parse response or too large") }
+                DispatchQueue.main.async { completion(nil, ServiceError("Failed to parse response or too large")) }
                 return
             }
             DispatchQueue.main.async { completion(obj, nil) }

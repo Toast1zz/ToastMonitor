@@ -66,9 +66,9 @@ enum ClaudeCodeParser {
         return out
     }
 
-    /// Session id of a primary transcript, for the v7 recount. A file under
-    /// `subagents` is not a session key: a leftover subagent transcript must
-    /// not wipe the parent session whose own log is already gone.
+    /// Session id of a primary transcript, for a recount or rebuild. A file
+    /// under `subagents` is not a session key: a leftover subagent transcript
+    /// does not stand for a parent session whose own log is already gone.
     static func recountSessionID(path: String) -> String? {
         if (path as NSString).pathComponents.contains("subagents") { return nil }
         let name = (path as NSString).lastPathComponent

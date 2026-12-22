@@ -29,6 +29,16 @@ enum DeepSeekBilling {
             case .invalidAmount: return "DeepSeek returned an unsupported wallet or cost amount."
             }
         }
+
+        var serviceError: ServiceError {
+            switch self {
+            case .invalidCredential, .expired: return ServiceError(.rejected, localizedDescription)
+            case .network: return ServiceError(.offline, localizedDescription)
+            case .keychain: return ServiceError(.keychain, localizedDescription)
+            case .http(let code): return .http(code, localizedDescription)
+            case .invalidResponse, .business, .schema, .invalidAmount: return ServiceError(localizedDescription)
+            }
+        }
     }
 
     static func failure(_ error: Error) -> Failure {
@@ -172,10 +182,6 @@ enum DeepSeekBilling {
             let end = calendar.date(byAdding: .day, value: 1, to: today) ?? now
             return Window(start: Int64(start.timeIntervalSince1970),
                           end: Int64(end.timeIntervalSince1970), offset: offset)
-        }
-
-        var timeZoneLabel: String {
-            String(format: "UTC%@%02d:%02d", offset < 0 ? "-" : "+", abs(offset) / 3600, abs(offset) % 3600 / 60)
         }
     }
 

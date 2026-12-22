@@ -32,9 +32,13 @@ enum Format {
     /// Date formatters are expensive and are reused by format and chart
     /// refreshes. The time-zone identifier is part of the key so a system
     /// time-zone change cannot return strings from the old zone.
-    private static func dateString(_ date: Date, format: String) -> String {
+    static func dateString(_ date: Date, format: String) -> String {
         dateFormatterCache.string(date, format: format)
     }
+
+    /// "Aug 5", in English like the rest of the interface.
+    static func monthDay(_ date: Date) -> String { dateString(date, format: "MMM d") }
+
     /// Exactly three significant digits with the unit: 1.23k, 12.3M, 190M,
     /// 4.15B. Trailing zeros stay (1.00M, 20.0M) so the width barely moves
     /// as the count grows — the menu bar item is sized by this string.
@@ -144,17 +148,11 @@ enum Format {
     /// yyyymmdd key -> English short date "Aug 5", regardless of the
     /// system locale.
     static func shortDayKey(_ key: Int64) -> String {
-        var c = DateComponents()
-        c.year = Int(key) / 10_000
-        c.month = (Int(key) / 100) % 100
-        c.day = Int(key % 100)
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone.current
-        guard let date = cal.date(from: c) else { return dayKeyString(key) }
-        return dateFormatterCache.string(date, format: "MMM d")
+        guard let date = Calendar.app.date(fromDayKey: key) else { return dayKeyString(key) }
+        return monthDay(date)
     }
 
-    /// "2026-08-05 14:23" ("—" when ts <= 0 per data-semantics.md)
+    /// "08-05 14:23" ("—" when ts <= 0 per data-semantics.md)
     static func dateTime(_ ts: Int64) -> String {
         guard ts > 0 else { return "—" }
         return dateString(Date(timeIntervalSince1970: TimeInterval(ts)), format: "MM-dd HH:mm")
@@ -181,16 +179,5 @@ enum Format {
     /// File size, human units ("128 KB", "3.4 MB") — for backup listings.
     static func bytes(_ n: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
-    }
-
-    /// Reset countdown: "3d 2h" / "1h 5m" / "in 45m".
-    static func countdown(_ secs: Int64) -> String {
-        if secs <= 0 { return "resetting soon" }
-        let d = secs / 86400
-        let h = (secs % 86400) / 3600
-        let m = (secs % 3600) / 60
-        if d > 0 { return "\(d)d \(h)h" }
-        if h > 0 { return "\(h)h \(m)m" }
-        return "in \(m)m"
     }
 }

@@ -175,8 +175,8 @@ final class TurnRollupTests: XCTestCase {
 
         let backupPath = tmpPath + ".bak"
         XCTAssertTrue(db.backup(to: backupPath))
-        XCTAssertTrue(db.clearAllData())
-        assertRollupMatchesRaw("clear all")
+        externalExec("DELETE FROM turns;")
+        assertRollupMatchesRaw("delete all")
         XCTAssertEqual(db.totals(from: 0, to: .max).count, 0)
         XCTAssertTrue(db.restore(from: backupPath))
         assertRollupMatchesRaw("restore")

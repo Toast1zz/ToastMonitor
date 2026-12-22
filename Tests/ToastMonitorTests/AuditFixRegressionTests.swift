@@ -130,9 +130,8 @@ final class AuditFixRegressionTests: XCTestCase {
         XCTAssertEqual(daily ?? 0, 20.0, accuracy: 0.01)
     }
 
-    /// M-10 & M-14: Database.clearAllData() clears in-memory balance series and
-    /// orCreditUsage respects beginOpenRouterCreditSeries epoch.
-    func testDatabaseSeriesClearedAndEpochFiltered() {
+    /// M-14: orCreditUsage respects the beginOpenRouterCreditSeries epoch.
+    func testCreditSeriesRespectsEpoch() {
         let path = FileManager.default.temporaryDirectory
             .appendingPathComponent("tm-audit-db-\(UUID().uuidString).db").path
         let db = Database.testInstance(path: path)
@@ -162,10 +161,6 @@ final class AuditFixRegressionTests: XCTestCase {
 
         db.insertDeepSeekBalance(currency: "USD", amount: 12.5, ts: 2_100)
         XCTAssertFalse(db.deepSeekBalances(currency: "USD", since: 0).isEmpty)
-
-        XCTAssertTrue(db.clearAllData())
-        XCTAssertTrue(db.orCreditUsage(since: 0).isEmpty)
-        XCTAssertTrue(db.deepSeekBalances(currency: "USD", since: 0).isEmpty)
     }
 
     /// Low-3: OmpParser.billedOrEstimatedCost must reject JSON booleans and
@@ -336,9 +331,9 @@ final class AuditFixRegressionTests: XCTestCase {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         }
 
-        XCTAssertEqual(client.state.error, "Claude usage API denied (HTTP 403)")
+        XCTAssertEqual(client.state.error?.message, "Claude usage API denied (HTTP 403)")
         XCTAssertNil(client.rejectedTokenForTesting)
-        XCTAssertGreaterThan(client.state.retryAt, Date().timeIntervalSince1970 + 60)
+        XCTAssertGreaterThan(client.nextAllowedRefresh, Date().timeIntervalSince1970 + 60)
     }
 
     func testPricingClampsNegativesAvoidsOverflowAndStripsRouterSuffixes() throws {

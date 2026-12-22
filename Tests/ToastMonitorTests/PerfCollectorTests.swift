@@ -279,7 +279,7 @@ final class PerfCollectorTests: XCTestCase {
 
     @MainActor
     func testPerformanceViewBuildAndSort() throws {
-        let dayKey = PerformanceView.dayKey(for: Date())
+        let dayKey = Calendar.app.dayKey(for: Date())
         let points = [
             PerfPoint(day: dayKey, tool: "claude", model: "claude-opus-5-5", ttftMs: 1_000, tokensPerSecond: 60),
             PerfPoint(day: dayKey, tool: "claude", model: "claude-opus-5-5", ttftMs: 2_000, tokensPerSecond: 80),
@@ -334,7 +334,7 @@ final class PerfCollectorTests: XCTestCase {
 
     @MainActor
     func testPerformanceViewSpeedModeSortAndSeries() throws {
-        let dayKey = PerformanceView.dayKey(for: Date())
+        let dayKey = Calendar.app.dayKey(for: Date())
         let points = [
             // Fast burst, slow end-to-end
             PerfPoint(day: dayKey, tool: "antigravity", model: "gemini-4-hydrogen",

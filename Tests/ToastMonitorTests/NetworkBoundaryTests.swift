@@ -120,40 +120,6 @@ final class NetworkBoundaryTests: XCTestCase {
         wait(for: [done], timeout: 5)
     }
 
-    // CLIENT-5: the remote watermark is diagnostic-only and persists just the
-    // timestamp — never "ts:eventID" (the eventID's colons were unparseable).
-    func testRemoteWatermarkPersistsTimestampOnly() {
-        let tmpPath = NSTemporaryDirectory() + "tm-test-\(UUID().uuidString).db"
-        let db = Database.testInstance(path: tmpPath)
-        defer {
-            db.close()
-            let fm = FileManager.default
-            try? fm.removeItem(atPath: tmpPath)
-            try? fm.removeItem(atPath: tmpPath + "-wal")
-            try? fm.removeItem(atPath: tmpPath + "-shm")
-        }
-        let now = Int64(Date().timeIntervalSince1970)
-        XCTAssertTrue(db.setSetting("src_claude", "remote"))
-        let row: [String: Any] = [
-            "tool": "claude",
-            "session_id": "wm-session",
-            "model": "claude-3-5-sonnet",
-            "last_seen": NSNumber(value: now),
-            "first_seen": NSNumber(value: now),
-            "input_tokens": NSNumber(value: 10),
-            "output_tokens": NSNumber(value: 5),
-            "event_id": "wm-event"
-        ]
-        HermesRemoteClient.shared.importFeed(["rows": [row]], database: db)
-
-        let watermark = db.setting("remote_watermark_claude")
-        XCTAssertNotNil(watermark)
-        XCTAssertFalse(watermark!.contains(":"),
-                       "watermark must not embed a colon-bearing eventID")
-        XCTAssertEqual(Int64(watermark!), now,
-                       "watermark is just the clamped timestamp")
-    }
-
     // CLIENT-8: the per-poll precomputed remote-source set must skip rows for
     // tools configured local, even when the feed offers them.
     func testRemoteImportSkipsLocallyConfiguredTools() {
@@ -184,8 +150,6 @@ final class NetworkBoundaryTests: XCTestCase {
         XCTAssertEqual(db.turns(sessionTool: "claude", sessionID: "s-remote").count, 1)
         XCTAssertEqual(db.turns(sessionTool: "codex", sessionID: "s-local").count, 0,
                        "locally-configured tools must not import remote rows")
-        XCTAssertNil(db.setting("remote_watermark_codex"),
-                     "no watermark is written for a skipped tool")
     }
 }
 

@@ -49,10 +49,10 @@ final class AuditFixCollectTests: XCTestCase {
         }
     }
 
-    // MARK: - 2. RemoteMirror bounded stderr & timeout watchdog
+    // MARK: - 2. Bounded stderr & timeout watchdog
 
     func testRunBoundedProcessCapsStderrAndEnforcesTimeout() {
-        let noisy = RemoteMirror.runBoundedProcess(
+        let noisy = BoundedProcess.run(
             executable: "/bin/sh",
             arguments: ["-c", "head -c 131072 /dev/zero | tr '\\0' 'x' >&2; exit 2"],
             timeout: 5,
@@ -64,7 +64,7 @@ final class AuditFixCollectTests: XCTestCase {
         XCTAssertLessThanOrEqual(noisy?.stderr.utf8.count ?? Int.max, 4_096)
 
         let t0 = Date()
-        let hung = RemoteMirror.runBoundedProcess(
+        let hung = BoundedProcess.run(
             executable: "/bin/sleep",
             arguments: ["10"],
             timeout: 0.25,

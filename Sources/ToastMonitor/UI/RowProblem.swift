@@ -10,68 +10,43 @@ struct RowProblem: Equatable {
     /// Account key inside Settings › Accounts to expand when opening Settings.
     var accountKey: String? = nil
 
-    /// Maps a client's error text to a plain explanation. `service` is the
-    /// row's name as the user sees it.
-    static func from(service: String, error: String, accountKey: String? = nil) -> RowProblem {
-        let text = error.lowercased()
-        if isConnectionProblem(text) {
-            return RowProblem(
-                title: "\(service) can’t connect",
-                detail: "This Mac appears to be offline or the service can’t be reached. "
-                    + "The numbers shown are from the last successful update, and ToastMonitor "
-                    + "tries again on its own.",
-                accountKey: accountKey)
+    /// A plain explanation of a client's error. `service` is the row's name
+    /// as the user sees it.
+    static func from(service: String, error: ServiceError, accountKey: String? = nil) -> RowProblem {
+        func problem(_ title: String, _ detail: String, opensSettings: Bool = false) -> RowProblem {
+            RowProblem(title: title, detail: detail, opensSettings: opensSettings, accountKey: accountKey)
         }
-        if text.contains("keychain") {
-            return RowProblem(
-                title: "\(service) login can’t be read",
-                detail: "Keychain did not let ToastMonitor read the saved login. Unlock the "
-                    + "login keychain or allow access when macOS asks, then refresh.",
-                accountKey: accountKey)
+        switch error.kind {
+        case .offline:
+            return problem("\(service) can’t connect",
+                           "This Mac appears to be offline or the service can’t be reached. "
+                               + "The numbers shown are from the last successful update, and ToastMonitor "
+                               + "tries again on its own.")
+        case .keychain:
+            return problem("\(service) login can’t be read",
+                           "Keychain did not let ToastMonitor read the saved login. Unlock the "
+                               + "login keychain or allow access when macOS asks, then refresh.")
+        case .claudeLoginExpired:
+            return problem("Claude login expired",
+                           "Open Terminal and run claude. It signs in again as it starts, and "
+                               + "ToastMonitor picks up the new login on its next refresh.")
+        case .claudeLoginMissing:
+            return problem("Claude login not found",
+                           "Open Terminal and run claude /login, then refresh ToastMonitor.")
+        case .grokLoginExpired:
+            return problem("Grok login expired",
+                           "Open Terminal and run grok. It renews the login as it starts, or asks "
+                               + "you to sign in again if it can’t.")
+        case .rejected, .redirected:
+            return problem("\(service) sign-in needs attention",
+                           "The saved login or key was refused or expired. Sign in again or replace the credentials "
+                               + "in Settings › Accounts.",
+                           opensSettings: true)
+        case .notConfigured, .needsAPIKey, .rateLimited, .server, .other:
+            return problem("\(service) couldn’t refresh",
+                           error.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                               + "\n\nToastMonitor tries again on its own.")
         }
-        if service.hasPrefix("Claude") {
-            if text.contains("expired") {
-                return RowProblem(
-                    title: "Claude login expired",
-                    detail: "Open Terminal and run claude. It signs in again as it starts, and "
-                        + "ToastMonitor picks up the new login on its next refresh.",
-                    accountKey: accountKey)
-            }
-            if text.contains("not found") {
-                return RowProblem(
-                    title: "Claude login not found",
-                    detail: "Open Terminal and run claude /login, then refresh ToastMonitor.",
-                    accountKey: accountKey)
-            }
-        }
-        if text.contains("grok login expired") {
-            return RowProblem(
-                title: "Grok login expired",
-                detail: "Open Terminal and run grok. It renews the login as it starts, or asks "
-                    + "you to sign in again if it can’t.",
-                accountKey: accountKey)
-        }
-        if text.contains("expired") || text.contains("401") || text.contains("403")
-            || text.contains("rejected") || text.contains("unauthorized")
-            || text.contains("redirect") || text.contains("302") {
-            return RowProblem(
-                title: "\(service) sign-in needs attention",
-                detail: "The saved login or key was refused or expired. Sign in again or replace the credentials "
-                    + "in Settings › Accounts.",
-                opensSettings: true,
-                accountKey: accountKey)
-        }
-        return RowProblem(
-            title: "\(service) couldn’t refresh",
-            detail: error.trimmingCharacters(in: .whitespacesAndNewlines)
-                + "\n\nToastMonitor tries again on its own.",
-            accountKey: accountKey)
-    }
-
-    private static func isConnectionProblem(_ text: String) -> Bool {
-        ["offline", "not connected", "network connection was lost", "timed out",
-         "could not connect", "cannot find host", "could not be found", "dns"]
-            .contains { text.contains($0) }
     }
 }
 

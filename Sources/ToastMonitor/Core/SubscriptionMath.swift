@@ -89,14 +89,6 @@ enum SubscriptionMath {
         }
     }
 
-    static func dateStr(_ d: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: d)
-    }
-
     private static func cycleBoundary(start: Date, cycle: String, index: Int) -> Date? {
         let step: Calendar.Component
         let stepCount: Int

@@ -14,7 +14,7 @@ import SQLite3
 ///
 /// Read-only: ToastMonitor never writes OpenCode's database and never
 /// refreshes the token itself. A refresh rotates the refresh token, so doing
-/// it here would sign OpenCode out; `OpenCodeCLIRefresher` lets OpenCode do it.
+/// it here would sign OpenCode out; `CLICommandRenewer` lets OpenCode do it.
 enum OpenCodeLocalLogin {
     nonisolated static let integrationID = "opencode"
     nonisolated static let defaultServer = "https://opencode.ai/console"

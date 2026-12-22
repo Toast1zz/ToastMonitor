@@ -31,15 +31,6 @@ enum HermesParser {
         return ([main] + named).filter { fm.fileExists(atPath: $0) }
     }
 
-    struct SessionRow {
-        let id: String
-        let title: String?
-        let createdAt: Int64
-        let updatedAt: Int64
-        let input: Int64
-        let output: Int64
-    }
-
     static func scan(database: any ParserStateStore = Database.shared) -> (turns: [TurnRecord], sessions: [SessionInfo]) {
         guard !ToolKind.hermes.sourceIsRemote else { return ([], []) }
         return scan(paths: dbPaths, database: database)

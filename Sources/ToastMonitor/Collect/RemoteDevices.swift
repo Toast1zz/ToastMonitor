@@ -353,8 +353,9 @@ final class DeviceSync: ObservableObject, @unchecked Sendable {
         let error = RemoteMirror.updateMirror(root: root, publication: publication,
                                               databases: tool.databases(in:)) { staging in
             tool.upgradeMirrorLayout(in: staging)
-            guard let result = RemoteMirror.runBoundedProcess(
-                executable: "/usr/bin/rsync", arguments: tool.rsyncArguments(host: host, root: staging)) else {
+            guard let result = BoundedProcess.run(
+                executable: "/usr/bin/rsync", arguments: tool.rsyncArguments(host: host, root: staging),
+                timeout: RemoteMirror.pullTimeout, maxStderrBytes: RemoteMirror.maxStderrBytes) else {
                 return "Could not start rsync"
             }
             if result.timedOut {

@@ -352,20 +352,6 @@ struct SessionDayGroup: Identifiable {
     let rows: [Database.SessionRow]
     var id: Date { day }
 
-    private static let dayFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US")
-        f.dateFormat = "EEE, MMM d"
-        return f
-    }()
-
-    private static let dayWithYearFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US")
-        f.dateFormat = "EEE, MMM d, yyyy"
-        return f
-    }()
-
     /// Rows arrive newest first, so consecutive rows of one day form a group.
     /// Zero/negative timestamps belong to "Unknown Date", never 1970-01-01.
     static func groups(_ rows: [Database.SessionRow]) -> [SessionDayGroup] {
@@ -381,9 +367,9 @@ struct SessionDayGroup: Identifiable {
             if calendar.isDateInToday(day) { title = "Today" }
             else if calendar.isDateInYesterday(day) { title = "Yesterday" }
             else if calendar.component(.year, from: day) == currentYear {
-                title = dayFormatter.string(from: day)
+                title = Format.dateString(day, format: "EEE, MMM d")
             } else {
-                title = dayWithYearFormatter.string(from: day)
+                title = Format.dateString(day, format: "EEE, MMM d, yyyy")
             }
             out.append(SessionDayGroup(day: day, title: title, rows: current))
         }
@@ -415,20 +401,6 @@ struct SessionRowView: View {
     let action: () -> Void
     @State private var hovering = false
 
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "HH:mm"
-        return f
-    }()
-
-    private static let dateTimeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US")
-        f.dateFormat = "MMM d"
-        return f
-    }()
-
     private var tool: ToolKind? { ToolKind(rawValue: row.tool) }
 
     private var title: String {
@@ -459,7 +431,7 @@ struct SessionRowView: View {
     private var updatedText: String {
         guard row.updated > 0 else { return "—" }
         let date = Date(timeIntervalSince1970: TimeInterval(row.updated))
-        return showDate ? Self.dateTimeFormatter.string(from: date) : Self.timeFormatter.string(from: date)
+        return Format.dateString(date, format: showDate ? "MMM d" : "HH:mm")
     }
 
     var body: some View {

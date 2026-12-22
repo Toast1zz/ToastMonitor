@@ -210,11 +210,6 @@ final class Database: @unchecked Sendable {
         return true
     }
 
-    var isHealthyOpen: Bool {
-        stateLock.lock(); defer { stateLock.unlock() }
-        return _isOpen && _openProblem == nil
-    }
-
     /// Test helper: isolated instance on a throwaway path.
     static func testInstance(path: String) -> Database {
         let d = Database()
@@ -310,7 +305,6 @@ final class Database: @unchecked Sendable {
         exec("PRAGMA synchronous=NORMAL;")
         exec("PRAGMA foreign_keys=ON;")
         migrate()
-        ensureBaseTables()
         migrateDropLegacyTurnsUnique()
         ensurePostMigrationIndexes()
         loadSettingsCache()
@@ -343,7 +337,7 @@ final class Database: @unchecked Sendable {
         }
         // Relabel before ensureRollup so a one-time rebuild picks up the
         // new cost_quality groups instead of firing per-row triggers.
-        _ = relabelOmpProviderCostsLocked()
+        relabelOmpProviderCosts()
         // Last: every migration above may rebuild or rewrite `turns`, and a
         // restored file may carry a stale rollup. Install, then verify.
         ensureRollup(forceVerify: verifyRollup)
@@ -443,32 +437,36 @@ final class Database: @unchecked Sendable {
         bumpDataVersion()
         return openProblem == nil
     }
+    private static let turnsTableSQL = """
+    CREATE TABLE IF NOT EXISTS turns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      tool TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      project TEXT,
+      model TEXT,
+      ts INTEGER NOT NULL,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+      cache_read INTEGER NOT NULL DEFAULT 0,
+      cache_write INTEGER NOT NULL DEFAULT 0,
+      cache_write_1h INTEGER,
+      cost REAL NOT NULL DEFAULT 0,
+      provider TEXT,
+      source_instance TEXT NOT NULL DEFAULT 'local',
+      pricing_version TEXT,
+      event_id TEXT,
+      cost_quality TEXT NOT NULL DEFAULT 'estimated'
+    );
+    """
+
     /// Older stores can report user_version=1 while missing tables that were
     /// created by the original bootstrap. Recreate absent tables before
     /// column migrations so startup never leaves a half-usable database.
-    private func ensureBaseTables() {
-        guard db != nil else { return }
-        guard execChecked("""
-        CREATE TABLE IF NOT EXISTS turns (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          tool TEXT NOT NULL,
-          session_id TEXT NOT NULL,
-          project TEXT,
-          model TEXT,
-          ts INTEGER NOT NULL,
-          input_tokens INTEGER NOT NULL DEFAULT 0,
-          output_tokens INTEGER NOT NULL DEFAULT 0,
-          reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-          cache_read INTEGER NOT NULL DEFAULT 0,
-          cache_write INTEGER NOT NULL DEFAULT 0,
-          cache_write_1h INTEGER,
-          cost REAL NOT NULL DEFAULT 0,
-          provider TEXT,
-          source_instance TEXT NOT NULL DEFAULT 'local',
-          pricing_version TEXT,
-          event_id TEXT,
-          cost_quality TEXT NOT NULL DEFAULT 'estimated'
-        );
+    @discardableResult
+    private func ensureBaseTables() -> Bool {
+        execChecked("""
+        \(Self.turnsTableSQL)
         CREATE TABLE IF NOT EXISTS sessions (
           tool TEXT NOT NULL,
           session_id TEXT NOT NULL,
@@ -575,10 +573,7 @@ final class Database: @unchecked Sendable {
           window_seconds INTEGER,
           PRIMARY KEY (source, window_key, ts)
         ) WITHOUT ROWID;
-        """) else {
-            NSLog("[ToastMonitor] base table bootstrap failed")
-            return
-        }
+        """)
     }
 
     private func ensurePostMigrationIndexes() {
@@ -608,6 +603,7 @@ final class Database: @unchecked Sendable {
         }
         // Databases created by versions before event_id/cost_quality existed
         // need the columns added before the table rebuild can copy rows.
+        transactionWriteError = false
         for (name, decl) in [("event_id", "TEXT"),
                              ("cost_quality", "TEXT NOT NULL DEFAULT 'estimated'"),
                              ("cache_read", "INTEGER NOT NULL DEFAULT 0"),
@@ -617,60 +613,42 @@ final class Database: @unchecked Sendable {
                              ("source_instance", "TEXT NOT NULL DEFAULT 'local'"),
                              ("pricing_version", "TEXT"),
                              ("cache_write_1h", "INTEGER")] {
-            var colStmt: OpaquePointer?
-            let check = "SELECT COUNT(*) FROM pragma_table_info('turns') WHERE name='\(name)';"
-            guard sqlite3_prepare_v2(db, check, -1, &colStmt, nil) == SQLITE_OK else {
-                rollbackOrPoison()
-                startupHadError = true
-                return
-            }
-            var exists = false
-            if sqlite3_step(colStmt) == SQLITE_ROW { exists = sqlite3_column_int(colStmt, 0) > 0 }
-            sqlite3_finalize(colStmt)
-            if !exists && !execChecked("ALTER TABLE turns ADD COLUMN \(name) \(decl);") {
-                rollbackOrPoison()
-                startupHadError = true
-                return
-            }
+            ensureColumn(name, decl, table: "turns")
         }
-        var stmt: OpaquePointer?
-        var n = 0
-        if sqlite3_prepare_v2(db, "SELECT n FROM _tm_detect LIMIT 1;", -1, &stmt, nil) == SQLITE_OK {
-            if sqlite3_step(stmt) == SQLITE_ROW { n = Int(sqlite3_column_int64(stmt, 0)) }
-            sqlite3_finalize(stmt)
-        } else {
-            // The temporary detector only exists for the connection that ran
-            // the migration. Older databases may have been created before it
-            // existed, so inspect the durable schema as a fallback.
-            if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='sqlite_autoindex_turns_1';", -1, &stmt, nil) == SQLITE_OK {
-                if sqlite3_step(stmt) == SQLITE_ROW { n = Int(sqlite3_column_int64(stmt, 0)) }
-                sqlite3_finalize(stmt)
-            }
+        guard !transactionWriteError else {
+            transactionWriteError = false
+            rollbackOrPoison()
+            startupHadError = true
+            return
         }
+        func hasIndex(_ name: String) -> Bool {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='index' AND name='\(name)';",
+                                     -1, &stmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(stmt) }
+            return sqlite3_step(stmt) == SQLITE_ROW
+        }
+        // Keep every row and make the later row's identity deterministic, so
+        // the unique index can be created.
+        let repairDuplicates = """
+        UPDATE turns SET event_id = event_id || ':dedup:' || id
+        WHERE event_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM turns t2
+          WHERE t2.tool = turns.tool AND t2.event_id = turns.event_id AND t2.id < turns.id
+        );
+        """
+        let uniqueEventIndex = "CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_event ON turns(tool, event_id) WHERE event_id IS NOT NULL;"
 
         // Fresh installs (and already-migrated DBs) have the event_id column:
-        // just make sure the dedupe index exists.
-        if n == 0 {
+        // just make sure the dedupe index exists. SQLite's autoindex marks the
+        // legacy constraint, which swallows distinct events that share a
+        // second and token counts.
+        guard hasIndex("sqlite_autoindex_turns_1") else {
             // A buggy pre-release may already contain duplicate event IDs.
-            // Keep every row and make the later row's identity deterministic
-            // before creating the unique index. Once it exists there are none.
-            var hasIndex = false
-            if sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_turns_event';", -1, &stmt, nil) == SQLITE_OK {
-                hasIndex = sqlite3_step(stmt) == SQLITE_ROW
-                sqlite3_finalize(stmt)
-            }
-            let repairDuplicates = """
-            UPDATE turns SET event_id = event_id || ':dedup:' || id
-            WHERE event_id IS NOT NULL AND EXISTS (
-              SELECT 1 FROM turns t2
-              WHERE t2.tool = turns.tool AND t2.event_id = turns.event_id AND t2.id < turns.id
-            );
-            """
-            if (!hasIndex && !execChecked(repairDuplicates))
-                || !execChecked("CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_event ON turns(tool, event_id) WHERE event_id IS NOT NULL;") {
-                rollbackOrPoison()
-                startupHadError = true
-            } else if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
+            // Once the unique index exists there are none.
+            if (!hasIndex("idx_turns_event") && !execChecked(repairDuplicates))
+                || !execChecked(uniqueEventIndex)
+                || sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
                 rollbackOrPoison()
                 startupHadError = true
             }
@@ -679,28 +657,7 @@ final class Database: @unchecked Sendable {
 
         let statements = [
             "ALTER TABLE turns RENAME TO turns_legacy;",
-            """
-            CREATE TABLE turns (
-              id INTEGER PRIMARY KEY AUTOINCREMENT,
-              tool TEXT NOT NULL,
-              session_id TEXT NOT NULL,
-              project TEXT,
-              model TEXT,
-              ts INTEGER NOT NULL,
-              input_tokens INTEGER NOT NULL DEFAULT 0,
-              output_tokens INTEGER NOT NULL DEFAULT 0,
-              reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-              cache_read INTEGER NOT NULL DEFAULT 0,
-              cache_write INTEGER NOT NULL DEFAULT 0,
-              cache_write_1h INTEGER,
-              cost REAL NOT NULL DEFAULT 0,
-              provider TEXT,
-              source_instance TEXT NOT NULL DEFAULT 'local',
-              pricing_version TEXT,
-              event_id TEXT,
-              cost_quality TEXT NOT NULL DEFAULT 'estimated'
-            );
-            """,
+            Self.turnsTableSQL,
             """
             INSERT INTO turns (id, tool, session_id, project, model, ts, input_tokens, output_tokens, reasoning_tokens, cache_read, cache_write, cache_write_1h, cost, provider, source_instance, pricing_version, event_id, cost_quality)
               SELECT id, tool, session_id, project, model, ts, input_tokens, output_tokens, reasoning_tokens, cache_read, cache_write, cache_write_1h, cost, provider, source_instance, pricing_version, event_id, cost_quality FROM turns_legacy;
@@ -711,24 +668,11 @@ final class Database: @unchecked Sendable {
               cost_quality = CASE WHEN tool='hermes' THEN 'unknown' ELSE COALESCE(NULLIF(cost_quality, ''), 'estimated') END
               WHERE event_id IS NULL;
             """,
-            """
-            UPDATE turns SET event_id = event_id || ':dedup:' || id
-            WHERE event_id IS NOT NULL AND EXISTS (
-              SELECT 1 FROM turns t2
-              WHERE t2.tool = turns.tool AND t2.event_id = turns.event_id AND t2.id < turns.id
-            );
-            """,
+            repairDuplicates,
+            // Takes the old table's indexes with it; ensurePostMigrationIndexes
+            // recreates them.
             "DROP TABLE turns_legacy;",
-            "CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns(ts);",
-            "CREATE INDEX IF NOT EXISTS idx_turns_tool ON turns(tool, ts);",
-            // The legacy rebuild drops the fresh-install idx_turns_session
-            // with turns_legacy; recreate it or session lookups go full-scan.
-            "CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(tool, session_id);",
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_event ON turns(tool, event_id) WHERE event_id IS NOT NULL;",
-            "CREATE INDEX IF NOT EXISTS idx_turns_backfill ON turns(id) WHERE cost = 0 AND tool != 'hermes' AND model IS NOT NULL AND model != '';",
-            "CREATE INDEX IF NOT EXISTS idx_turns_unversioned ON turns(id) WHERE pricing_version IS NULL AND cost_quality = 'estimated' AND tool != 'hermes';",
-            "CREATE INDEX IF NOT EXISTS idx_turns_source ON turns(tool, source_instance, ts);",
-            "CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(tool, updated);"
+            uniqueEventIndex,
         ]
         for sql in statements {
             var err: UnsafeMutablePointer<CChar>?
@@ -749,170 +693,24 @@ final class Database: @unchecked Sendable {
         NSLog("[ToastMonitor] turns table rebuilt without legacy UNIQUE")
     }
 
+    /// Versioned migrations: the schema version lives in PRAGMA user_version;
+    /// each step runs once, in order, and a failed one stops the run.
     private func migrate() {
-        // Versioned migrations: schema version tracked in
-        // PRAGMA user_version; each version runs once, in order.
         // Captured before any step runs. A fresh file is 0; an upgrade is
-        // whatever the last shipped schema wrote. `previousVersion` below is
-        // read again after v1 and is 1 for both.
+        // whatever the last shipped schema wrote.
         let versionAtOpen = userVersion()
-        let current = versionAtOpen
-        if current < 1 {
-            guard let db else { return }
-            guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
-                startupHadError = true
-                return
-            }
-            let ok = execChecked("""
-            CREATE TABLE IF NOT EXISTS turns (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          tool TEXT NOT NULL,
-          session_id TEXT NOT NULL,
-          project TEXT,
-          model TEXT,
-          ts INTEGER NOT NULL,
-          input_tokens INTEGER NOT NULL DEFAULT 0,
-          output_tokens INTEGER NOT NULL DEFAULT 0,
-          reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-          cache_read INTEGER NOT NULL DEFAULT 0,
-          cache_write INTEGER NOT NULL DEFAULT 0,
-          cache_write_1h INTEGER,
-          cost REAL NOT NULL DEFAULT 0,
-          provider TEXT,
-          source_instance TEXT NOT NULL DEFAULT 'local',
-          pricing_version TEXT,
-          event_id TEXT,
-          cost_quality TEXT NOT NULL DEFAULT 'estimated'
-        );
-        CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns(ts);
-        CREATE INDEX IF NOT EXISTS idx_turns_tool ON turns(tool, ts);
-        CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(tool, session_id);
-        -- Partial index for the cost backfill scan: only rows that still
-        -- need pricing, so the 60s backfill never full-scans the table.
-        CREATE INDEX IF NOT EXISTS idx_turns_backfill
-          ON turns(id) WHERE cost = 0 AND tool != 'hermes'
-                       AND model IS NOT NULL AND model != '';
-
-        CREATE TABLE IF NOT EXISTS sessions (
-          tool TEXT NOT NULL,
-          session_id TEXT NOT NULL,
-          title TEXT,
-          project TEXT,
-          model TEXT,
-          created INTEGER NOT NULL DEFAULT 0,
-          updated INTEGER NOT NULL DEFAULT 0,
-          PRIMARY KEY(tool, session_id)
-        );
-        -- Recent-session ordering: sessions() sorts by updated DESC.
-        -- Created after the sessions table (the earlier position referenced
-        -- a table that may not exist yet on fresh installs).
-        CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(tool, updated);
-
-        CREATE TABLE IF NOT EXISTS scan_state (
-          source TEXT PRIMARY KEY,
-          size INTEGER NOT NULL DEFAULT 0,
-          mtime INTEGER NOT NULL DEFAULT 0,
-          identity INTEGER NOT NULL DEFAULT 0,
-          context TEXT,
-          last_scan INTEGER NOT NULL DEFAULT 0
-        );
-
-        CREATE TABLE IF NOT EXISTS session_totals (
-          tool TEXT NOT NULL,
-          session_id TEXT NOT NULL,
-          input INTEGER NOT NULL DEFAULT 0,
-          output INTEGER NOT NULL DEFAULT 0,
-          cache_read INTEGER NOT NULL DEFAULT 0,
-          cache_write INTEGER NOT NULL DEFAULT 0,
-          cost REAL NOT NULL DEFAULT 0,
-          updated INTEGER NOT NULL DEFAULT 0,
-          PRIMARY KEY(tool, session_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS openrouter_snapshots (
-          ts INTEGER PRIMARY KEY,
-          usage REAL NOT NULL DEFAULT 0,
-          usage_daily REAL NOT NULL DEFAULT 0,
-          usage_weekly REAL NOT NULL DEFAULT 0,
-          usage_monthly REAL NOT NULL DEFAULT 0,
-          limit_amount REAL,
-          limit_remaining REAL,
-          limit_reset TEXT,
-          is_free_tier INTEGER NOT NULL DEFAULT 0,
-          credits_total REAL,
-          credits_usage REAL,
-          account_usage REAL,
-          account_balance REAL,
-          is_management_key INTEGER NOT NULL DEFAULT 0
-        );
-
-        CREATE TABLE IF NOT EXISTS opencodego_snapshots (
-          ts INTEGER PRIMARY KEY,
-          rolling_pct REAL,
-          rolling_reset INTEGER,
-          weekly_pct REAL,
-          weekly_reset INTEGER,
-          monthly_pct REAL,
-          monthly_reset INTEGER
-        );
-
-        CREATE TABLE IF NOT EXISTS subscriptions (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          name TEXT NOT NULL,
-          plan TEXT NOT NULL DEFAULT '',
-          start_date INTEGER NOT NULL DEFAULT 0,
-          end_date INTEGER NOT NULL DEFAULT 0,
-          cycle TEXT NOT NULL DEFAULT 'monthly',
-          price REAL NOT NULL DEFAULT 0,
-          currency TEXT NOT NULL DEFAULT 'USD'
-        );
-
-        -- Rebuild id=0 rows with real auto-increment ids.
-        INSERT INTO subscriptions (name, plan, start_date, cycle, price, currency)
-        SELECT name, plan, start_date, cycle, price, currency FROM subscriptions WHERE id=0;
-        DELETE FROM subscriptions WHERE id=0;
-
-        -- The event_id unique index is created AFTER the legacy table
-        -- rebuild (see migrateDropLegacyTurnsUnique) — on legacy schemas the
-        -- column does not exist yet and index creation would abort the batch.
-
-        -- The legacy table-level UNIQUE(tool, session_id, ts,
-        -- input, output) must go — it still swallows distinct events that
-        -- share the same second and token counts. Rebuild the table without it.
-        -- (Detected by the presence of SQLite's autoindex for that constraint.)
-        CREATE TEMP TABLE IF NOT EXISTS _tm_detect (n INTEGER);
-        DELETE FROM _tm_detect;
-        INSERT INTO _tm_detect SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='sqlite_autoindex_turns_1';
-        -- The actual rebuild runs below in Swift (conditional, in a transaction).
-
-        CREATE TABLE IF NOT EXISTS settings (
-          k TEXT PRIMARY KEY,
-          v TEXT
-        );
-        """) && setUserVersion(1)
-            if ok {
-                if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
-                    rollbackOrPoison()
-                    startupHadError = true
-                    return
-                }
-            } else {
-                rollbackOrPoison()
-                startupHadError = true
-                return
-            }
-        }
-        // Old stores can lack tables the steps below alter, and a failed step
-        // now stops the run, so recreate them first.
-        ensureBaseTables()
-        var currentVersion = userVersion()
-        if currentVersion < 3 {
-            guard let db else { return }
-            guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
-                startupHadError = true
-                return
-            }
-            transactionWriteError = false
+        guard migrationStep(to: 1, {
+            ensureBaseTables() && execChecked("""
+            -- Rebuild id=0 rows with real auto-increment ids.
+            INSERT INTO subscriptions (name, plan, start_date, cycle, price, currency)
+            SELECT name, plan, start_date, cycle, price, currency FROM subscriptions WHERE id=0;
+            DELETE FROM subscriptions WHERE id=0;
+            """)
+        }) else { return }
+        // Old stores can lack tables the steps below alter, so recreate them
+        // first. v5 (perf_samples, perf_cursors) and v6
+        // (deepseek_balance_samples) only added tables, so they need no step.
+        guard ensureBaseTables(), migrationStep(to: 3, {
             ensureColumn("reasoning_tokens", "INTEGER NOT NULL DEFAULT 0", table: "turns")
             ensureColumn("provider", "TEXT", table: "turns")
             ensureColumn("source_instance", "TEXT NOT NULL DEFAULT 'local'", table: "turns")
@@ -921,170 +719,57 @@ final class Database: @unchecked Sendable {
             ensureColumn("identity", "INTEGER NOT NULL DEFAULT 0", table: "scan_state")
             ensureColumn("end_date", "INTEGER NOT NULL DEFAULT 0", table: "subscriptions")
             ensureColumn("reasoning", "INTEGER NOT NULL DEFAULT 0", table: "session_totals")
-            let ok = !transactionWriteError
-                && execChecked("CREATE INDEX IF NOT EXISTS idx_turns_source ON turns(tool, source_instance, ts);")
-                && setUserVersion(3)
-            if ok && sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
-                transactionWriteError = false
-                currentVersion = 3
-            } else {
-                rollbackOrPoison()
-                setUserVersion(currentVersion)
-                transactionWriteError = false
-                startupHadError = true
-                return
-            }
-        }
-        // v4: openrouter_snapshots account columns, added here once rather
-        // than probed on every snapshot insert.
-        if currentVersion < 4 {
-            guard let db else { return }
-            guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
-                startupHadError = true
-                return
-            }
-            transactionWriteError = false
+            return true
+        }), migrationStep(to: 4, {
             ensureColumn("credits_total", "REAL", table: "openrouter_snapshots")
             ensureColumn("credits_usage", "REAL", table: "openrouter_snapshots")
             ensureColumn("account_usage", "REAL", table: "openrouter_snapshots")
             ensureColumn("account_balance", "REAL", table: "openrouter_snapshots")
             ensureColumn("is_management_key", "INTEGER NOT NULL DEFAULT 0", table: "openrouter_snapshots")
-            let ok = !transactionWriteError && setUserVersion(4)
-            if ok && sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
-                transactionWriteError = false
-                currentVersion = 4
-            } else {
-                rollbackOrPoison()
-                setUserVersion(currentVersion)
-                transactionWriteError = false
-                startupHadError = true
-                return
-            }
-        }
-        // v5: per-call timing (time to first token, output speed). Kept apart
-        // from `turns` so its merge-by-request upserts never touch usage rows,
-        // with its own cursors so a first run backfills existing transcripts.
-        if currentVersion < 5 {
-            guard let db else { return }
-            guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
-                startupHadError = true
-                return
-            }
-            let ok = execChecked("""
-            CREATE TABLE IF NOT EXISTS perf_samples (
-              tool TEXT NOT NULL,
-              key TEXT NOT NULL,
-              model TEXT,
-              request_ms INTEGER,
-              first_ms INTEGER,
-              last_ms INTEGER,
-              output_tokens INTEGER NOT NULL DEFAULT 0,
-              PRIMARY KEY (tool, key)
-            ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS idx_perf_first ON perf_samples(first_ms) WHERE first_ms IS NOT NULL;
-            CREATE INDEX IF NOT EXISTS idx_perf_incomplete ON perf_samples(request_ms) WHERE first_ms IS NULL;
-            CREATE TABLE IF NOT EXISTS perf_cursors (
-              source TEXT PRIMARY KEY,
-              size INTEGER NOT NULL,
-              identity INTEGER NOT NULL DEFAULT 0
-            );
-            """) && setUserVersion(5)
-            if ok && sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
-                currentVersion = 5
-            } else {
-                rollbackOrPoison()
-                setUserVersion(currentVersion)
-                startupHadError = true
-                return
-            }
-        }
-        // v6: DeepSeek balance history. Its API has no spend history for
-        // API-key logins, so the burn rate comes from how the balance falls.
-        if currentVersion < 6 {
-            guard let db else { return }
-            guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
-                startupHadError = true
-                return
-            }
-            let ok = execChecked("""
-            CREATE TABLE IF NOT EXISTS deepseek_balance_samples (
-              ts INTEGER NOT NULL,
-              currency TEXT NOT NULL,
-              amount REAL NOT NULL,
-              PRIMARY KEY (ts, currency)
-            ) WITHOUT ROWID;
-            """) && setUserVersion(6)
-            if ok && sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
-                currentVersion = 6
-            } else {
-                rollbackOrPoison()
-                setUserVersion(currentVersion)
-                startupHadError = true
-                return
-            }
-        }
-        // v7 does not delete rows. The collector rebuilds only the sessions
-        // whose logs are still on disk. `usage_recount_v7` stays pending
-        // until that rescan runs. Codex and Grok quota were on for every
-        // database that already existed; a fresh install leaves them unset.
-        if currentVersion < 7 {
-            guard let db else { return }
-            guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
-                startupHadError = true
-                return
-            }
-            var sql = """
-            CREATE TABLE IF NOT EXISTS settings (
-              k TEXT PRIMARY KEY,
-              v TEXT
-            );
+            return true
+        }), migrationStep(to: 7, {
+            // Deletes nothing itself: `usage_recount_v7` stays pending until
+            // the collector has re-read the logs still on disk. Codex and
+            // Grok quota were on for every database that already existed; a
+            // fresh install leaves them unset.
+            execChecked("""
             INSERT INTO settings (k, v) VALUES ('usage_recount_v7', 'pending')
             ON CONFLICT(k) DO UPDATE SET v=excluded.v;
-            """
-            if versionAtOpen > 0 {
-                sql += """
-                INSERT INTO settings (k, v) VALUES ('codex_quota_enabled', '1')
-                ON CONFLICT(k) DO NOTHING;
-                INSERT INTO settings (k, v) VALUES ('grok_quota_enabled', '1')
-                ON CONFLICT(k) DO NOTHING;
-                """
-            }
-            let ok = execChecked(sql) && setUserVersion(7)
-            if ok && sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
-                currentVersion = 7
-            } else {
-                rollbackOrPoison()
-                setUserVersion(currentVersion)
-                startupHadError = true
-                return
-            }
-        }
-        // v8: the one-hour share of Claude cache writes. NULL means not known
+            """) && (versionAtOpen == 0 || execChecked("""
+            INSERT INTO settings (k, v) VALUES ('codex_quota_enabled', '1'), ('grok_quota_enabled', '1')
+            ON CONFLICT(k) DO NOTHING;
+            """))
+        }) else { return }
+        // The one-hour share of Claude cache writes. NULL means not known
         // yet; `cache_split_replay` has the collector read logs still on disk
         // to fill it. Rows whose log is gone stay NULL and keep their cost.
-        if currentVersion < 8 {
-            guard let db else { return }
-            guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
-                startupHadError = true
-                return
-            }
-            transactionWriteError = false
+        _ = migrationStep(to: 8) {
             ensureColumn("cache_write_1h", "INTEGER", table: "turns")
-            let ok = !transactionWriteError && execChecked("""
+            return execChecked("""
             INSERT INTO settings (k, v) VALUES ('cache_split_replay', 'pending')
             ON CONFLICT(k) DO UPDATE SET v=excluded.v;
-            """) && setUserVersion(8)
-            if ok && sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK {
-                transactionWriteError = false
-                currentVersion = 8
-            } else {
-                rollbackOrPoison()
-                setUserVersion(currentVersion)
-                transactionWriteError = false
-                startupHadError = true
-                return
-            }
+            """)
         }
+    }
+
+    /// Runs `body` in its own transaction and stamps `version` when the store
+    /// is older. False when it failed: the step is rolled back, version
+    /// included, and startup reports the store as damaged.
+    private func migrationStep(to version: Int32, _ body: () -> Bool) -> Bool {
+        guard userVersion() < version else { return true }
+        guard let db, sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
+            startupHadError = true
+            return false
+        }
+        transactionWriteError = false
+        let ok = body() && !transactionWriteError && setUserVersion(version)
+            && sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK
+        transactionWriteError = false
+        if !ok {
+            rollbackOrPoison()
+            startupHadError = true
+        }
+        return ok
     }
 
     /// The user_version the last migration step sets.
@@ -1130,9 +815,9 @@ final class Database: @unchecked Sendable {
 
     // MARK: - Scans
 
-    /// Inserts turn rows. Duplicates are ignored (by event_id when present,
-    /// otherwise by the legacy compound key). Transaction-aware: joins an
-    /// outer `inTransaction` instead of committing independently.
+    /// Inserts turn rows. A row whose event_id is already stored is merged
+    /// into it (see `usageMerge`), never added twice. Transaction-aware: joins
+    /// an outer `inTransaction` instead of committing independently.
     /// Returns false when the write failed (caller should roll back).
     @discardableResult
     func insertTurns(_ turns: [TurnRecord]) -> Bool {
@@ -1360,7 +1045,7 @@ final class Database: @unchecked Sendable {
     }
 
     /// Runs a body inside one transaction. When the body returns false the
-    /// transaction is rolled back and no cursor/watermark may advance.
+    /// transaction is rolled back and no cursor may advance.
     /// Nested calls (body invoking inTransaction again) join the outer
     /// transaction instead of starting a second one.
     func inTransaction(_ body: () -> Bool) -> Bool {
@@ -1388,40 +1073,19 @@ final class Database: @unchecked Sendable {
                 pendingSettingsCache = nil
                 return true
             }
-            pendingSettingsCache = nil
-            totalsCache = nil
-            scanStatesCache = nil
             NSLog("[ToastMonitor] ingestion COMMIT failed")
-            if sqlite3_exec(db, "ROLLBACK;", nil, nil, nil) != SQLITE_OK {
-                // Both COMMIT and ROLLBACK failed (persistent I/O error): the
-                // connection is stuck in an open transaction. Every later
-                // inTransaction would silently JOIN it and lose its writes,
-                // so poison the connection instead — subsequent operations
-                // fail loudly until the next open().
-                NSLog("[ToastMonitor] ROLLBACK failed too; poisoning connection")
-                sqlite3_close_v2(db)
-                self.db = nil
-                stateLock.lock(); _isOpen = false; _cacheScopeID &+= 1; stateLock.unlock()
-            }
         } else {
-            pendingSettingsCache = nil
-            totalsCache = nil
-            scanStatesCache = nil
             NSLog("[ToastMonitor] ingestion transaction rolled back")
-            if sqlite3_exec(db, "ROLLBACK;", nil, nil, nil) != SQLITE_OK {
-                NSLog("[ToastMonitor] ROLLBACK failed; poisoning connection")
-                sqlite3_close_v2(db)
-                self.db = nil
-                stateLock.lock(); _isOpen = false; _cacheScopeID &+= 1; stateLock.unlock()
-            }
         }
+        pendingSettingsCache = nil
+        rollbackOrPoison()
         return false
     }
 
     /// Rolls back the current transaction; if ROLLBACK itself fails the
     /// connection is stuck in an open transaction and every later write
     /// would silently join (and lose) it — poison the connection instead
-    /// (close + nil), mirroring inTransaction's failure handling. Callers
+    /// (close + nil), so they fail loudly until the next open(). Callers
     /// must hold the lock and be inside an open transaction.
     private func rollbackOrPoison() {
         totalsCache = nil
@@ -1752,7 +1416,7 @@ final class Database: @unchecked Sendable {
 
     /// One-shot after the v8 migration: rewinds every Claude log so its rows
     /// pick up the one-hour cache share. Event ids keep the replay from adding
-    /// rows, and the sessions are not deleted first as in a rebuild.
+    /// rows.
     func replayClaudeForCacheSplit(paths: [String]) {
         lock.lock(); defer { lock.unlock() }
         guard setting("cache_split_replay") == "pending" else { return }
@@ -1770,14 +1434,10 @@ final class Database: @unchecked Sendable {
     /// and no rows are deleted. Zero-cost estimated rows stay estimated
     /// because the old parser used 0 both for "no bill" and "missing".
     @discardableResult
-    func relabelOmpProviderCosts(force: Bool = false) -> Int {
+    func relabelOmpProviderCosts() -> Int {
         lock.lock(); defer { lock.unlock() }
-        return relabelOmpProviderCostsLocked(force: force)
-    }
-
-    private func relabelOmpProviderCostsLocked(force: Bool = false) -> Int {
         guard let db else { return 0 }
-        if !force, setting("omp_actual_cost_quality_v1") == "1" { return 0 }
+        if setting("omp_actual_cost_quality_v1") == "1" { return 0 }
         let sql = """
         UPDATE turns SET cost_quality = 'actual'
         WHERE tool = 'omp' AND cost_quality = 'estimated' AND cost > 0;
@@ -2452,38 +2112,6 @@ final class Database: @unchecked Sendable {
         }
     }
 
-    func orSnapshots(limit: Int = 500) -> [ORSnapshot] {
-        lock.lock(); defer { lock.unlock() }
-        var out: [ORSnapshot] = []
-        guard let db else { return out }
-        var stmt: OpaquePointer?
-        let sql = """
-        SELECT ts, usage, usage_daily, usage_weekly, usage_monthly, limit_amount, limit_remaining,
-               limit_reset, is_free_tier, credits_total, credits_usage, account_usage, account_balance, is_management_key
-        FROM openrouter_snapshots ORDER BY ts DESC LIMIT ?;
-        """
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return out }
-        sqlite3_bind_int64(stmt, 1, Int64(limit))
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            out.append(ORSnapshot(
-                ts: sqlite3_column_int64(stmt, 0),
-                usage: sqlite3_column_double(stmt, 1),
-                usageDaily: sqlite3_column_double(stmt, 2),
-                usageWeekly: sqlite3_column_double(stmt, 3),
-                usageMonthly: sqlite3_column_double(stmt, 4),
-                limit: sqlite3_column_type(stmt, 5) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 5),
-                limitRemaining: sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 6),
-                limitReset: colStr(stmt, 7),
-                isFreeTier: sqlite3_column_int(stmt, 8) != 0,
-                creditsTotal: sqlite3_column_type(stmt, 9) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 9),
-                creditsUsage: sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 10),
-                accountUsage: sqlite3_column_type(stmt, 11) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 11),
-                accountBalance: sqlite3_column_type(stmt, 12) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 12),
-                isManagementKey: sqlite3_column_int(stmt, 13) != 0))
-        }
-        sqlite3_finalize(stmt)
-        return out
-    }
     /// Deletes quota-snapshot rows older than 400 days, so a
     /// long-running poller cannot grow the tables without bound. Internal so
     /// tests can drive the DELETE deterministically; the insert paths throttle
@@ -2503,7 +2131,7 @@ final class Database: @unchecked Sendable {
         reloadBalanceSeries()
     }
 
-    /// Throttled entry point used by insertORSnapshot/insertOGSnapshot: the
+    /// Throttled entry point used by insertORSnapshot: the
     /// DELETE runs at most once per hour (same pattern as backfillCosts).
     /// Caller must hold the lock.
     private func pruneSnapshotsIfDue() {
@@ -2515,8 +2143,8 @@ final class Database: @unchecked Sendable {
         _ = setSetting("snapshot_prune_last", "\(now)")
     }
 
-    /// Weekly WAL checkpoint + VACUUM. Deletes/updates (clearAllData,
-    /// snapshot prune, resetLocalUsage) never shrink the SQLite file, so a
+    /// Weekly WAL checkpoint + VACUUM. Deletes/updates (snapshot prune,
+    /// resetLocalUsage) never shrink the SQLite file, so a
     /// long-running store grows unbounded. Gated weekly AND on file size so
     /// small stores skip the work entirely. The collector calls it after a scan.
     func optimizeIfDue() {
@@ -2998,75 +2626,6 @@ final class Database: @unchecked Sendable {
         )
     }
 
-    // MARK: - OpenCode Go quota snapshots
-
-    struct OGSnapshot: Identifiable, Sendable {
-        let ts: Int64
-        let rollingPct: Double?
-        let rollingReset: Int64?
-        let weeklyPct: Double?
-        let weeklyReset: Int64?
-        let monthlyPct: Double?
-        let monthlyReset: Int64?
-
-        var id: Int64 { ts }
-    }
-
-    @discardableResult
-    func insertOGSnapshot(_ s: OGSnapshot) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        guard let db else { return false }
-        var stmt: OpaquePointer?
-        let sql = """
-        INSERT OR REPLACE INTO opencodego_snapshots
-        (ts, rolling_pct, rolling_reset, weekly_pct, weekly_reset, monthly_pct, monthly_reset)
-        VALUES (?,?,?,?,?,?,?);
-        """
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { markTransactionWriteFailure(); return false }
-        sqlite3_bind_int64(stmt, 1, s.ts)
-        if let v = s.rollingPct { sqlite3_bind_double(stmt, 2, v) } else { sqlite3_bind_null(stmt, 2) }
-        if let v = s.rollingReset { sqlite3_bind_int64(stmt, 3, v) } else { sqlite3_bind_null(stmt, 3) }
-        if let v = s.weeklyPct { sqlite3_bind_double(stmt, 4, v) } else { sqlite3_bind_null(stmt, 4) }
-        if let v = s.weeklyReset { sqlite3_bind_int64(stmt, 5, v) } else { sqlite3_bind_null(stmt, 5) }
-        if let v = s.monthlyPct { sqlite3_bind_double(stmt, 6, v) } else { sqlite3_bind_null(stmt, 6) }
-        if let v = s.monthlyReset { sqlite3_bind_int64(stmt, 7, v) } else { sqlite3_bind_null(stmt, 7) }
-        let rc = sqlite3_step(stmt)
-        sqlite3_finalize(stmt)
-        if rc != SQLITE_DONE { markTransactionWriteFailure(); return false }
-        pruneSnapshotsIfDue()
-        return true
-    }
-
-    func ogSnapshots(limit: Int = 200) -> [OGSnapshot] {
-        lock.lock(); defer { lock.unlock() }
-        var out: [OGSnapshot] = []
-        guard let db else { return out }
-        var stmt: OpaquePointer?
-        let sql = """
-        SELECT ts, rolling_pct, rolling_reset, weekly_pct, weekly_reset, monthly_pct, monthly_reset
-        FROM opencodego_snapshots ORDER BY ts DESC LIMIT ?;
-        """
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return out }
-        sqlite3_bind_int64(stmt, 1, Int64(limit))
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            out.append(OGSnapshot(
-                ts: sqlite3_column_int64(stmt, 0),
-                rollingPct: optDouble(stmt, 1), rollingReset: optInt(stmt, 2),
-                weeklyPct: optDouble(stmt, 3), weeklyReset: optInt(stmt, 4),
-                monthlyPct: optDouble(stmt, 5), monthlyReset: optInt(stmt, 6)))
-        }
-        sqlite3_finalize(stmt)
-        return out
-    }
-
-    private func optDouble(_ stmt: OpaquePointer?, _ idx: Int32) -> Double? {
-        sqlite3_column_type(stmt, idx) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, idx)
-    }
-
-    private func optInt(_ stmt: OpaquePointer?, _ idx: Int32) -> Int64? {
-        sqlite3_column_type(stmt, idx) == SQLITE_NULL ? nil : sqlite3_column_int64(stmt, idx)
-    }
-
     // MARK: - Subscriptions (fixed-cost side)
 
     struct Subscription: Identifiable, Equatable, Sendable {
@@ -3075,7 +2634,7 @@ final class Database: @unchecked Sendable {
         var plan: String      // "" | "go" | "openrouter" | "claude" | "openai" | "grok" | "google"
         var startDate: Int64  // unix seconds
         var endDate: Int64 = 0 // 0 = active; unix seconds when it ended/stops
-        var cycle: String     // "monthly" | "yearly"
+        var cycle: String     // "weekly" | "monthly" | "yearly"
         var price: Double
         var currency: String
     }
@@ -3416,20 +2975,15 @@ final class Database: @unchecked Sendable {
         var keptTokens: Int64 = 0
     }
 
-    /// Session ids a rebuild removes, and the logs to read again. Codex files
-    /// without a usable id stay out of both, as in the v7 recount: replaying
-    /// them without deleting their rows is not safe.
+    /// Session ids a rebuild reads again. Codex files without a usable id are
+    /// left out, as in the v7 recount: their rows can't be matched to a log.
     private func rebuildTargets(claudePaths: [String], codexPaths: [String])
-        -> (claude: Set<String>, codex: Set<String>, reset: [String]) {
+        -> (claude: Set<String>, codex: Set<String>) {
         let claude = Set(claudePaths.compactMap { ClaudeCodeParser.recountSessionID(path: $0) })
-        var codex = Set<String>()
-        var reset = claudePaths
-        for path in codexPaths {
-            guard let sid = CodexParser.recountSessionID(path: path, context: scanState(path).context) else { continue }
-            codex.insert(sid)
-            reset.append(path)
-        }
-        return (claude, codex, reset)
+        let codex = Set(codexPaths.compactMap {
+            CodexParser.recountSessionID(path: $0, context: scanState($0).context)
+        })
+        return (claude, codex)
     }
 
     func previewLocalRebuild(claudePaths: [String], codexPaths: [String]) -> LocalRebuildPreview {
@@ -3480,82 +3034,6 @@ final class Database: @unchecked Sendable {
 
     func resetLocalUsage(claudePaths: [String], codexPaths: [String]) -> Bool {
         replayUsage(claude: claudePaths, codex: codexPaths, dsh: [], migration: false)
-    }
-
-    /// Clears usage/history tables without touching settings or credentials.
-    /// The caller must create a protected backup first. Any failed statement
-    /// rolls back; if rollback itself fails, this connection is poisoned.
-    func clearAllData() -> Bool {
-        let cleared: Bool = {
-            lock.lock(); defer { lock.unlock() }
-            guard let db else { return false }
-            guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else {
-                return false
-            }
-            let tables = [
-                "turns", "sessions", "scan_state", "session_totals",
-                "openrouter_snapshots", "opencodego_snapshots", "subscriptions",
-                "claude_quota_samples", "quota_samples", "perf_samples", "perf_cursors",
-                "deepseek_balance_samples",
-                // Resets the AUTOINCREMENT counters for turns/subscriptions so
-                // re-imported ids start from 1 again.
-                "sqlite_sequence"
-            ]
-            for table in tables {
-                guard sqlite3_exec(db, "DELETE FROM \(table);", nil, nil, nil) == SQLITE_OK else {
-                    rollbackOrPoison()
-                    return false
-                }
-            }
-            let transientSettingsSQL = """
-            DELETE FROM settings
-            WHERE k IN (
-              'opencode_row_watermark',
-              'last_scan_heartbeat',
-              'claude_quota_cache_v1',
-              'claude_quota_last_attempt_ts',
-              'claude_quota_backoff_until_ts',
-              'or_credits_epoch',
-              'deepseek_balance_epoch'
-            )
-            OR k GLOB 'opencode_perf_pending_*'
-            OR k LIKE 'antigravity_gen_%'
-            OR k LIKE 'remote_watermark_%';
-            """
-            guard sqlite3_exec(db, transientSettingsSQL, nil, nil, nil) == SQLITE_OK else {
-                rollbackOrPoison()
-                return false
-            }
-            guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
-                rollbackOrPoison()
-                return false
-            }
-            loadSettingsCache()
-            lastBackfillAttempt = 0
-            lastPruneAttempt = 0
-            lastVacuumAttempt = 0
-            // Deletes do not move MAX(id), so the turns key component alone would
-            // not change; bump the version stamp so snapshot caches invalidate.
-            // Subscriptions were wiped: mirror the subscription write paths and
-            // re-notify the UI.
-            bumpDataVersion()
-            scanStatesCache = nil
-            totalsCache = nil
-            stateLock.lock(); _cacheScopeID &+= 1; stateLock.unlock()
-            seriesLock.lock()
-            orCreditSeries = []
-            deepSeekSeries = [:]
-            seriesLock.unlock()
-            PerfCollector.resetCaches()
-            AntigravityParser.resetCaches()
-            CodexParser.resetCaches()
-            return true
-        }()
-        if cleared {
-            NotificationCenter.default.post(name: Self.didResetState, object: nil)
-            NotificationCenter.default.post(name: Self.subscriptionsDidChange, object: nil)
-        }
-        return cleared
     }
 
     func backup(to destination: String, overwrite: Bool = true) -> Bool {
@@ -3856,7 +3334,6 @@ final class Database: @unchecked Sendable {
         out["sessions"] = count("sessions")
         out["subscriptions"] = count("subscriptions")
         out["or_snapshots"] = count("openrouter_snapshots")
-        out["go_snapshots"] = count("opencodego_snapshots")
         out["scan_state_entries"] = count("scan_state")
         out["user_version"] = userVersion()
 
@@ -3962,17 +3439,18 @@ final class Database: @unchecked Sendable {
     /// max timestamp, so snapshot caches recompute only when it changes.
     /// Includes the local date so "today" rolls over at midnight.
     /// turns uses MAX(id) (O(1)) rather than COUNT(*): inserts grow it but
-    /// deletes do not, so clearAllData/resetLocalUsage/restore must bump
-    /// `data_version` explicitly.
+    /// deletes do not, so resetLocalUsage/restore must bump
+    /// `data_version` explicitly. The balance histories grow all year, so
+    /// they are never counted whole: only their newest rows are read.
     func dataVersionKey() -> String {
         lock.lock(); defer { lock.unlock() }
         guard let db else { return "closed" }
         var stmt: OpaquePointer?
         let sql = """
         SELECT (SELECT COALESCE(MAX(id),0) FROM turns) || ':' || (SELECT COALESCE(MAX(ts),0) FROM turns)
-            || '|' || (SELECT COUNT(*) || ':' || COALESCE(MAX(ts),0) FROM opencodego_snapshots)
-            || '|' || (SELECT COUNT(*) || ':' || COALESCE(MAX(ts),0) FROM openrouter_snapshots)
-            || '|' || (SELECT COUNT(*) || ':' || COALESCE(MAX(ts),0) FROM deepseek_balance_samples)
+            || '|' || (SELECT COALESCE(MAX(ts),0) FROM openrouter_snapshots)
+            || '|' || (SELECT COUNT(*) || ':' || COALESCE(MAX(ts),0) FROM deepseek_balance_samples
+                       WHERE ts = (SELECT MAX(ts) FROM deepseek_balance_samples))
             || '|' || (SELECT COUNT(*) || ':' || COALESCE(MAX(id),0) FROM subscriptions)
             || '|' || (SELECT COUNT(*) || ':' || COALESCE(MAX(ts),0) FROM claude_quota_samples)
             || '|' || COALESCE((SELECT v FROM settings WHERE k='or_credits_epoch'), '0')

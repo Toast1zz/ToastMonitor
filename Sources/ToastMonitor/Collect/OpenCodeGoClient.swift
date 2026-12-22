@@ -18,16 +18,12 @@ final class OpenCodeGoClient: ObservableObject {
     /// Earlier builds scraped the dashboard page with a session cookie.
     nonisolated static let legacyCookieAccount = "go-auth-cookie"
 
-    nonisolated static let notConfiguredError = "Not configured"
-    nonisolated static let apiKeyNeededError = "OpenCode Go now needs an API key; set it up again"
-    nonisolated static let localLoginExpiredError = "OpenCode login expired; sign in again with opencode auth login"
+    nonisolated static let notConfiguredError = ServiceError(.notConfigured, "Not configured")
+    nonisolated static let apiKeyNeededError = ServiceError(.needsAPIKey, "OpenCode Go now needs an API key; set it up again")
+    nonisolated static let localLoginExpiredError = ServiceError(.rejected, "OpenCode login expired; sign in again with opencode auth login")
 
-    /// Plan caps in USD (from opencode.ai/docs/go).
-    nonisolated static let rollingLimitUSD: Double = 12
-    nonisolated static let weeklyLimitUSD: Double = 30
+    /// Monthly plan cap in USD (from opencode.ai/docs/go).
     nonisolated static let monthlyLimitUSD: Double = 60
-    /// Default subscription price ($10 buys $60 of usage); editable in Settings.
-    nonisolated static let monthlyPriceUSD: Double = 10
 
     struct State {
         var rollingPct: Double?
@@ -37,7 +33,7 @@ final class OpenCodeGoClient: ObservableObject {
         var monthlyPct: Double?
         var monthlyReset: Int64?
         var lastOK: Int64 = 0
-        var error: String?
+        var error: ServiceError?
         var isLoading = false
         /// Wall-clock fetch time (absolute reset = lastSync + resetInSec).
         var lastSync: Int64 = 0
@@ -75,7 +71,7 @@ final class OpenCodeGoClient: ObservableObject {
 
     init(configuration: URLSessionConfiguration? = nil, database: Database = .shared,
          localLogin: @escaping @Sendable () -> OpenCodeLocalLogin.Login? = { OpenCodeLocalLogin.load() },
-         renewLocalLogin: @escaping @Sendable () -> CLIRenewalOutcome = { OpenCodeCLIRefresher.refresh() }) {
+         renewLocalLogin: @escaping @Sendable () -> CLIRenewalOutcome = { CLICommandRenewer.openCode.refresh() }) {
         self.database = database
         self.localLoginLoader = localLogin
         self.localLoginRenewer = renewLocalLogin
@@ -208,8 +204,8 @@ final class OpenCodeGoClient: ObservableObject {
             configured = false
             keychainLocked = outcome.locked
             state.error = outcome.locked
-                ? "Keychain locked or access denied; API key was not saved"
-                : "Keychain write failed — API key not saved"
+                ? ServiceError(.keychain, "Keychain locked or access denied; API key was not saved")
+                : ServiceError(.keychain, "Keychain write failed — API key not saved")
             return false
         }
         keychainLocked = false
@@ -235,7 +231,7 @@ final class OpenCodeGoClient: ObservableObject {
     func clear() -> Bool {
         invalidateInFlight()
         guard Self.deleteKeychainCredentials() else {
-            state.error = "Keychain delete failed — credentials still stored"
+            state.error = ServiceError(.keychain, "Keychain delete failed — credentials still stored")
             return false
         }
         applyClearSuccess()
@@ -249,7 +245,7 @@ final class OpenCodeGoClient: ObservableObject {
             Self.deleteKeychainCredentials()
         }.value
         guard ok else {
-            state.error = "Keychain delete failed — credentials still stored"
+            state.error = ServiceError(.keychain, "Keychain delete failed — credentials still stored")
             return false
         }
         applyClearSuccess()
@@ -294,8 +290,8 @@ final class OpenCodeGoClient: ObservableObject {
         }
     }
 
-    private var unconfiguredError: String {
-        if keychainLocked { return "Keychain locked or access denied" }
+    private var unconfiguredError: ServiceError {
+        if keychainLocked { return ServiceError(.keychain, "Keychain locked or access denied") }
         if needsAPIKey { return Self.apiKeyNeededError }
         return Self.notConfiguredError
     }
@@ -412,17 +408,17 @@ final class OpenCodeGoClient: ObservableObject {
                 self.inFlight = false
                 self.state.isLoading = false
                 if let err {
-                    self.state.error = err.localizedDescription
+                    self.state.error = .transport(err)
                     self.backoff.failed()
                     return
                 }
                 guard let http = resp as? HTTPURLResponse else {
-                    self.state.error = "No HTTP response"
+                    self.state.error = .noResponse
                     self.backoff.failed()
                     return
                 }
                 if (300..<400).contains(http.statusCode) {
-                    self.state.error = "Redirect rejected (HTTP \(http.statusCode))"
+                    self.state.error = .redirect(http.statusCode)
                     self.backoff.failed()
                     return
                 }
@@ -435,25 +431,25 @@ final class OpenCodeGoClient: ObservableObject {
                         self.renewLocalLogin = true
                         self.state.error = Self.localLoginExpiredError
                     } else {
-                        self.state.error = "API key rejected (HTTP 401)"
+                        self.state.error = ServiceError(.rejected, "API key rejected (HTTP 401)")
                     }
                     self.backoff.failed()
                     return
                 case 403:
-                    self.state.error = localLogin
+                    self.state.error = ServiceError(.rejected, localLogin
                         ? "OpenCode Go unavailable: this OpenCode workspace has no Go subscription (HTTP 403)"
-                        : "OpenCode Go unavailable: no Go subscription or API key lacks workspace access (HTTP 403)"
+                        : "OpenCode Go unavailable: no Go subscription or API key lacks workspace access (HTTP 403)")
                     self.backoff.failed()
                     return
                 default:
-                    self.state.error = "HTTP \(http.statusCode)"
+                    self.state.error = .http(http.statusCode, "HTTP \(http.statusCode)")
                     self.backoff.failed()
                     return
                 }
                 let now = Date()
                 guard let data, data.count <= Self.maxResponseLength,
                       let usage = Self.parse(data, now: now) else {
-                    self.state.error = "Unexpected usage response"
+                    self.state.error = ServiceError("Unexpected usage response")
                     self.backoff.failed()
                     return
                 }
@@ -469,23 +465,10 @@ final class OpenCodeGoClient: ObservableObject {
                 self.state.lastSync = Int64(now.timeIntervalSince1970)
                 self.state.error = nil
                 self.backoff.succeeded()
-                self.persist()
             }
         }.resume()
     }
 
-    private func persist() {
-        let s = state
-        let snap = Database.OGSnapshot(
-            ts: Int64(Date().timeIntervalSince1970),
-            rollingPct: s.rollingPct, rollingReset: s.rollingReset,
-            weeklyPct: s.weeklyPct, weeklyReset: s.weeklyReset,
-            monthlyPct: s.monthlyPct, monthlyReset: s.monthlyReset)
-        // DB write off the main actor.
-        DispatchQueue.global(qos: .utility).async { [database] in
-            database.insertOGSnapshot(snap)
-        }
-    }
 
     // MARK: - Parsing
 
@@ -517,19 +500,9 @@ final class OpenCodeGoClient: ObservableObject {
         guard let dict = raw as? [String: Any],
               let pct = (dict["percent"] as? NSNumber)?.doubleValue,
               pct.isFinite, pct >= 0,
-              let resetsAt = resetDate(dict["resetsAt"]) else { return nil }
+              let resetsAt = (dict["resetsAt"] as? String).flatMap(ISODate.parse) else { return nil }
         let seconds = max(0, resetsAt.timeIntervalSince(now))
         guard seconds <= 366 * 86_400 else { return nil }
         return WindowUsage(pct: min(pct, 100), reset: Int64(seconds.rounded()))
-    }
-
-    nonisolated private static func resetDate(_ raw: Any?) -> Date? {
-        guard let text = raw as? String, text.count <= 64 else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: text) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: text)
     }
 }

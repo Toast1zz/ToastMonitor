@@ -10,6 +10,17 @@ extension Calendar {
         calendar.firstWeekday = Calendar.current.firstWeekday
         return calendar
     }
+
+    /// yyyymmdd, the key every day bucket uses.
+    func dayKey(for date: Date) -> Int64 {
+        let c = dateComponents([.year, .month, .day], from: date)
+        return Int64((c.year ?? 0) * 10_000 + (c.month ?? 0) * 100 + (c.day ?? 0))
+    }
+
+    /// Start of the day a key names.
+    func date(fromDayKey key: Int64) -> Date? {
+        date(from: DateComponents(year: Int(key) / 10_000, month: Int(key) / 100 % 100, day: Int(key) % 100))
+    }
 }
 
 enum UsagePeriodMode: String, CaseIterable, Identifiable {
@@ -61,15 +72,6 @@ struct UsagePeriodConfiguration: Equatable {
         case .today: return "Today"
         case .week: return mode == .calendar ? "Weekly" : "7 Days"
         case .month: return mode == .calendar ? "Monthly" : "30 Days"
-        case .all: return "All Time"
-        }
-    }
-
-    func title(for slot: UsagePeriodSlot) -> String {
-        switch slot {
-        case .today: return "Today's Usage"
-        case .week: return mode == .calendar ? "Weekly Usage" : "Last 7 Days"
-        case .month: return mode == .calendar ? "Monthly Usage" : "Last 30 Days"
         case .all: return "All Time"
         }
     }

@@ -41,19 +41,7 @@ final class ClaudeQuotaClient: ObservableObject {
         var sevenDay: Window?
         var sevenDayOpus: Window?
         var lastSync: Int64 = 0
-        var error: String?
-        /// When the next request is allowed (unix seconds; 0 = now), so the
-        /// row can say when a failed fetch will be retried.
-        var retryAt: TimeInterval = 0
-
-        /// The window(s) besides the weekly one that are close enough to
-        /// exhaustion to be worth flagging (5h and, rarely, a weekly-Opus
-        /// window). The popover shows weekly as the primary number and
-        /// these underneath, so a critical 5h window still needs its own
-        /// signal — this is what puts the star on the row.
-        var hasCriticalSecondaryWindow: Bool {
-            [fiveHour, sevenDayOpus].compactMap { $0 }.contains { $0.usedPercent > 80 }
-        }
+        var error: ServiceError?
     }
 
     /// Opt-in: unlike Go/OpenRouter/Command Code, this source needs no
@@ -86,7 +74,7 @@ final class ClaudeQuotaClient: ObservableObject {
     /// so a relaunch cannot discard a server-imposed backoff.
     private var backoffAttempt = 0
     private var backoffIsRateLimited = false
-    private var nextAllowedRefresh: TimeInterval = 0
+    private(set) var nextAllowedRefresh: TimeInterval = 0
     /// Last attempt time (success or failure), independent of the backoff
     /// above. This is the soft cooldown that keeps passive triggers (app
     /// launch, the periodic timer, popover/dashboard becoming visible) from
@@ -138,10 +126,6 @@ final class ClaudeQuotaClient: ObservableObject {
         }
     }
 
-    func setErrorForTesting(_ message: String?) {
-        state.error = message
-    }
-
     func simulateRenewalFailureForTesting(outcome: CLIRenewalOutcome?) {
         renewalFailed(outcome: outcome)
     }
@@ -175,10 +159,8 @@ final class ClaudeQuotaClient: ObservableObject {
            let v = TimeInterval(raw), v.isFinite, v >= 0 {
             if v <= now + 24 * 3600 {
                 nextAllowedRefresh = v
-                state.retryAt = v
             } else {
                 nextAllowedRefresh = 0
-                state.retryAt = 0
                 persistSetting(Self.backoffUntilSettingKey, nil)
             }
         }
@@ -326,17 +308,21 @@ final class ClaudeQuotaClient: ObservableObject {
         return credentials.accessToken == rejectedToken
     }
 
-    private func renewalFailed(outcome: CLIRenewalOutcome?) {
-        let rejected = rejectedToken != nil
-        renewalRetry.schedule(counting: outcome != .throttled) { [weak self] in
+    private func scheduleRenewal(counting: Bool) {
+        renewalRetry.schedule(counting: counting) { [weak self] in
             guard let self else { return }
             self.refresh(force: true, renewing: true,
                          retestRejected: self.renewalRetry.shouldRetestRejectedToken)
         }
+    }
+
+    private func renewalFailed(outcome: CLIRenewalOutcome?) {
+        let rejected = rejectedToken != nil
+        scheduleRenewal(counting: outcome != .throttled)
         if renewalRetry.shouldReport {
             state.error = rejected
-                ? "Claude login expired — run claude /login to restore"
-                : "Login expired — run claude in Terminal"
+                ? ServiceError(.claudeLoginExpired, "Claude login expired — run claude /login to restore")
+                : ServiceError(.claudeLoginExpired, "Login expired — run claude in Terminal")
         }
     }
 
@@ -351,11 +337,7 @@ final class ClaudeQuotaClient: ObservableObject {
         guard enabled, !isDemo else { return }
         if inFlight {
             if renewing {
-                renewalRetry.schedule(counting: false) { [weak self] in
-                    guard let self else { return }
-                    self.refresh(force: true, renewing: true,
-                                 retestRejected: self.renewalRetry.shouldRetestRejectedToken)
-                }
+                scheduleRenewal(counting: false)
             }
             return
         }
@@ -407,8 +389,8 @@ final class ClaudeQuotaClient: ObservableObject {
                     // user to log in again would send them down the wrong path.
                     self.state.configured = denied
                     self.state.error = denied
-                        ? "Claude login unreadable (Keychain denied access)"
-                        : "Claude login not found (run claude /login to restore)"
+                        ? ServiceError(.keychain, "Claude login unreadable (Keychain denied access)")
+                        : ServiceError(.claudeLoginMissing, "Claude login not found (run claude /login to restore)")
                     return
                 }
                 self.state.configured = true
@@ -428,11 +410,7 @@ final class ClaudeQuotaClient: ObservableObject {
                 guard Date().timeIntervalSince1970 >= self.nextAllowedRefresh else {
                     self.inFlight = false
                     if renewing || self.renewalRetry.failures > 0 {
-                        self.renewalRetry.schedule(counting: false) { [weak self] in
-                            guard let self else { return }
-                            self.refresh(force: true, renewing: true,
-                                         retestRejected: self.renewalRetry.shouldRetestRejectedToken)
-                        }
+                        self.scheduleRenewal(counting: false)
                     }
                     return
                 }
@@ -701,22 +679,16 @@ final class ClaudeQuotaClient: ObservableObject {
                 guard self.refreshGeneration == generation else { return }
                 self.inFlight = false
                 if let err {
-                    self.state.error = err.localizedDescription
-                    self.applyBackoff(retryAfterHeader: nil)
-                    self.scheduleBackgroundRecoveryIfNeeded(usedCLI: usedCLI)
+                    self.requestFailed(.transport(err), retryAfter: nil, usedCLI: usedCLI)
                     return
                 }
                 guard let http = resp as? HTTPURLResponse else {
-                    self.state.error = "No HTTP response"
-                    self.applyBackoff(retryAfterHeader: nil)
-                    self.scheduleBackgroundRecoveryIfNeeded(usedCLI: usedCLI)
+                    self.requestFailed(.noResponse, retryAfter: nil, usedCLI: usedCLI)
                     return
                 }
                 let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
                 if (300..<400).contains(http.statusCode) {
-                    self.state.error = "Redirect rejected (HTTP \(http.statusCode))"
-                    self.applyBackoff(retryAfterHeader: retryAfter)
-                    self.scheduleBackgroundRecoveryIfNeeded(usedCLI: usedCLI)
+                    self.requestFailed(.redirect(http.statusCode), retryAfter: retryAfter, usedCLI: usedCLI)
                     return
                 }
                 if http.statusCode == 401 {
@@ -732,35 +704,27 @@ final class ClaudeQuotaClient: ObservableObject {
                     return
                 }
                 if http.statusCode == 403 {
-                    self.state.error = "Claude usage API denied (HTTP 403)"
-                    self.applyBackoff(retryAfterHeader: retryAfter)
-                    self.scheduleBackgroundRecoveryIfNeeded(usedCLI: usedCLI)
+                    self.requestFailed(ServiceError(.rejected, "Claude usage API denied (HTTP 403)"), retryAfter: retryAfter, usedCLI: usedCLI)
                     return
                 }
                 guard http.statusCode == 200 else {
-                    switch http.statusCode {
-                    case 429: self.state.error = "Rate limited by Anthropic (HTTP 429)"
-                    default: self.state.error = "usage API HTTP \(http.statusCode)"
-                    }
-                    self.applyBackoff(retryAfterHeader: retryAfter, rateLimited: http.statusCode == 429)
-                    self.scheduleBackgroundRecoveryIfNeeded(usedCLI: usedCLI)
+                    let limited = http.statusCode == 429
+                    self.requestFailed(.http(http.statusCode, limited ? "Rate limited by Anthropic (HTTP 429)"
+                                                 : "usage API HTTP \(http.statusCode)"),
+                                       retryAfter: retryAfter, rateLimited: limited, usedCLI: usedCLI)
                     return
                 }
                 guard http.expectedContentLength <= Self.maxResponseBytes,
                       let data, data.count <= Self.maxResponseBytes,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    self.state.error = "Failed to parse usage response"
-                    self.applyBackoff(retryAfterHeader: retryAfter)
-                    self.scheduleBackgroundRecoveryIfNeeded(usedCLI: usedCLI)
+                    self.requestFailed(ServiceError("Failed to parse usage response"), retryAfter: retryAfter, usedCLI: usedCLI)
                     return
                 }
                 let parsed = Self.parseUsage(json)
                 guard parsed.fiveHour != nil || parsed.sevenDay != nil || parsed.sevenDayOpus != nil else {
                     // A 200 with no window we recognise means the response
                     // shape moved; say so instead of showing a stale percent.
-                    self.state.error = "usage API returned no known rate-limit window"
-                    self.applyBackoff(retryAfterHeader: retryAfter)
-                    self.scheduleBackgroundRecoveryIfNeeded(usedCLI: usedCLI)
+                    self.requestFailed(ServiceError("usage API returned no known rate-limit window"), retryAfter: retryAfter, usedCLI: usedCLI)
                     return
                 }
                 if usedCLI || self.renewalRetry.failures > 0 {
@@ -844,14 +808,7 @@ final class ClaudeQuotaClient: ObservableObject {
         if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
             return bounded(number.doubleValue)
         }
-        guard let text = value as? String, text.count <= 64 else { return nil }
-        let withFractional = ISO8601DateFormatter()
-        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFractional.date(from: text) { return bounded(date.timeIntervalSince1970) }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        if let date = plain.date(from: text) { return bounded(date.timeIntervalSince1970) }
-        return nil
+        return (value as? String).flatMap(ISODate.parse).flatMap { bounded($0.timeIntervalSince1970) }
     }
 
     // MARK: - Backoff (Retry-After aware, jittered)
@@ -907,11 +864,13 @@ final class ClaudeQuotaClient: ObservableObject {
               (usedCLI || renewalRetry.failures > 0 || rejectedToken != nil || state.lastSync == 0) else {
             return
         }
-        renewalRetry.schedule(counting: false) { [weak self] in
-            guard let self else { return }
-            self.refresh(force: true, renewing: true,
-                         retestRejected: self.renewalRetry.shouldRetestRejectedToken)
-        }
+        scheduleRenewal(counting: false)
+    }
+
+    private func requestFailed(_ error: ServiceError, retryAfter: String?, rateLimited: Bool = false, usedCLI: Bool) {
+        state.error = error
+        applyBackoff(retryAfterHeader: retryAfter, rateLimited: rateLimited)
+        scheduleBackgroundRecoveryIfNeeded(usedCLI: usedCLI)
     }
 
     private func applyBackoff(retryAfterHeader: String?, rateLimited: Bool = false) {
@@ -966,7 +925,6 @@ final class ClaudeQuotaClient: ObservableObject {
 
     private func persistBackoffUntil(_ t: TimeInterval) {
         nextAllowedRefresh = t
-        state.retryAt = t
         guard persistsState else { return }
         persistSetting(Self.backoffUntilSettingKey, t > 0 ? String(t) : nil)
     }

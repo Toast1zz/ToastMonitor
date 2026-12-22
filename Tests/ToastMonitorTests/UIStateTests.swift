@@ -101,46 +101,6 @@ final class UIStateTests: XCTestCase {
         XCTAssertFalse(r4)
     }
 
-    // MARK: - UI-10: AppState snapshot accessors are read-only getters
-
-    /// UI-10 removed the dead per-property setters; every accessor must still
-    /// read through to the backing snapshot. Touching each property here also
-    /// fails the build if a getter is ever deleted or renamed. The only
-    /// value-level assertion is on `tool == "all"`, which holds both for the
-    /// zero-initialized state and after any refresh (totals always key "all").
-    func testAppStateSnapshotGettersRemainExposed() {
-        let app = AppState.shared
-        XCTAssertEqual(app.today.tool, "all")
-        XCTAssertEqual(app.week.tool, "all")
-        XCTAssertEqual(app.month.tool, "all")
-        XCTAssertEqual(app.all.tool, "all")
-        _ = app.todayTokens
-        _ = app.weekTokens
-        _ = app.monthTokens
-        _ = app.allTokens
-        _ = app.byToolToday
-        _ = app.byToolWeek
-        _ = app.byToolMonth
-        _ = app.byToolAll
-        _ = app.apiValueToday
-        _ = app.apiValueWeek
-        _ = app.apiValueMonth
-        _ = app.apiValueAll
-        _ = app.costToday
-        _ = app.costWeek
-        _ = app.costMonth
-        _ = app.costAll
-        _ = app.modelAggs
-        _ = app.modelAggsToday
-        _ = app.modelAggsMonth
-        _ = app.modelAggsAll
-        _ = app.heatmap
-        _ = app.heatmapCost
-        _ = app.subscriptions
-        _ = app.lastScan
-        _ = app.snapshotFetchedAt
-    }
-
     func testRefreshCoordinatorCoalescesPendingManualRequest() {
         var coordinator = RefreshCoordinator()
         let first = coordinator.request(manual: false, now: 100, watchdogSeconds: 10)

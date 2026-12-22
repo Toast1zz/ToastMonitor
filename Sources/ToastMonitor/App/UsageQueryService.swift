@@ -19,49 +19,34 @@ final class UsageQueryService: @unchecked Sendable {
     /// Fields needed by the status bar and popover. Dashboard-only model and
     /// calendar data is intentionally absent so a lightweight refresh never
     /// performs the annual aggregation queries.
+    /// Everything shown for one period.
+    struct PeriodUsage: Sendable {
+        var totals: Database.ToolTotals = aggregate([])
+        /// `byTool`'s tokens, the off-Mac Claude estimate included.
+        var tokens: Int64 = 0
+        var byTool: [Database.ToolTotals] = []
+        var models: [Database.ModelAgg] = []
+        var cost = CostQuality(estimated: 0, actual: 0)
+        /// All tools' turns (Hermes included) at API list prices.
+        var apiValue: Double = 0
+    }
+
     struct LightSnapshot: Sendable {
-        var today: Database.ToolTotals
-        var week: Database.ToolTotals
-        var month: Database.ToolTotals
-        var all: Database.ToolTotals
-        var todayTokens: Int64
-        var weekTokens: Int64
-        var monthTokens: Int64
-        var allTokens: Int64
-        var byToolToday: [Database.ToolTotals]
-        var byToolWeek: [Database.ToolTotals]
-        var byToolMonth: [Database.ToolTotals]
-        var byToolAll: [Database.ToolTotals]
-        /// Per-model totals for each period; the popover's breakdown can
-        /// switch from tools to models without a full dashboard snapshot.
-        var modelAggsToday: [Database.ModelAgg] = []
-        var modelAggsWeek: [Database.ModelAgg] = []
-        var modelAggsMonth: [Database.ModelAgg] = []
-        var modelAggsAll: [Database.ModelAgg] = []
-        var costToday: CostQuality
-        var costWeek: CostQuality
-        var costMonth: CostQuality
-        var costAll: CostQuality
-        var apiValueToday: Double
-        var apiValueWeek: Double
-        var apiValueMonth: Double
-        var apiValueAll: Double
-        var subscriptions: [Database.Subscription]
+        var periods: [UsagePeriodSlot: PeriodUsage] = [:]
+        var subscriptions: [Database.Subscription] = []
         var orCreditSamples: [(ts: Int64, value: Double)] = []
         var deepSeekBalanceSamples: [String: [(ts: Int64, value: Double)]] = [:]
-        var lastScan: Int64
-        var fetchedAt: Int64
+        var lastScan: Int64 = 0
+        var fetchedAt: Int64 = 0
         let revision = UUID()
+
+        subscript(slot: UsagePeriodSlot) -> PeriodUsage { periods[slot] ?? PeriodUsage() }
     }
 
     /// Complete dashboard snapshot. `light` is computed once and reused,
     /// avoiding a second round of status/popover aggregate work.
     struct Snapshot: Sendable {
         var light: LightSnapshot
-        var modelAggs: [Database.ModelAgg]
-        var modelAggsToday: [Database.ModelAgg]
-        var modelAggsMonth: [Database.ModelAgg]
-        var modelAggsAll: [Database.ModelAgg]
         var heatmap: [Int64: Int64]
         var heatmapCost: [Int64: Double]
     }
@@ -77,11 +62,13 @@ final class UsageQueryService: @unchecked Sendable {
     private var cachedPerfPoints: (key: String, points: [PerfPoint])?
     /// Estimated Claude tokens used outside this Mac. Recomputed only when a
     /// new quota sample lands or every 5 minutes — not on every new turn,
-    /// since it scans all local Claude turns since the first sample.
+    /// since it scans all local Claude turns since the first sample. Keep
+    /// `dataVersionKey` out of the key; a rebuild or restore clears it.
     private var cachedElsewhere: (key: String, estimate: ClaudeNonLocalEstimator.TokenEstimate?)?
     private var lightComputations = 0
     private var fullComputations = 0
     private var dailyComputations = 0
+    private var elsewhereComputations = 0
 
     private let currentDate: @Sendable () -> Date
 
@@ -97,13 +84,15 @@ final class UsageQueryService: @unchecked Sendable {
         let lightComputations: Int
         let fullComputations: Int
         let dailyComputations: Int
+        let elsewhereComputations: Int
     }
 
     func cacheDiagnostics() -> CacheDiagnostics {
         queue.sync {
             CacheDiagnostics(lightComputations: lightComputations,
                              fullComputations: fullComputations,
-                             dailyComputations: dailyComputations)
+                             dailyComputations: dailyComputations,
+                             elsewhereComputations: elsewhereComputations)
         }
     }
 
@@ -181,10 +170,6 @@ final class UsageQueryService: @unchecked Sendable {
         }
     }
 
-    private static func localDayKey(_ date: Date) -> Int {
-        let comps = Calendar.app.dateComponents([.year, .month, .day], from: date)
-        return (comps.year ?? 0) * 10_000 + (comps.month ?? 0) * 100 + (comps.day ?? 0)
-    }
 
     /// One year of day (yyyymmdd) -> primary tokens for the popover. The
     /// dashboard gets its heatmap from AppState's complete snapshot; the
@@ -215,7 +200,7 @@ final class UsageQueryService: @unchecked Sendable {
 
     func loadPerfPoints(days: Int, completion: @escaping @MainActor @Sendable ([PerfPoint]) -> Void) {
         queue.async {
-            let todayKey = Self.localDayKey(self.currentDate())
+            let todayKey = Calendar.app.dayKey(for: self.currentDate())
             let key = "\(self.database.dataVersionKey())|day=\(todayKey)|days=\(days)"
             if let c = self.cachedPerfPoints, c.key == key {
                 DispatchQueue.main.async { completion(c.points) }
@@ -272,67 +257,39 @@ final class UsageQueryService: @unchecked Sendable {
                               now: Date) -> LightSnapshot {
         lightComputations += 1
         let nowTs = Int64(now.timeIntervalSince1970)
-        let todayRange = configuration.range(for: .today, now: now)
-        let weekRange = configuration.range(for: .week, now: now)
-        let monthRange = configuration.range(for: .month, now: now)
-        let allRange = configuration.range(for: .all, now: now)
-
-        func costQuality(from: Int64, to: Int64) -> CostQuality {
-            let b = database.costBreakdown(from: from, to: to)
-            return CostQuality(estimated: b.estimated, actual: b.actual,
-                               deepseekActual: b.deepseekActual, openrouterActual: b.openrouterActual)
-        }
-
-        // The grouped rows already contain every total; deriving the four
-        // period totals avoids four additional aggregate scans.
-        let localToday = database.totalsByTool(from: todayRange.start, to: todayRange.end)
-        let localWeek = database.totalsByTool(from: weekRange.start, to: weekRange.end)
-        let localMonth = database.totalsByTool(from: monthRange.start, to: monthRange.end)
-        let localAll = database.totalsByTool(from: allRange.start, to: allRange.end)
         // Claude usage that left no local transcript (Cowork, claude.ai,
         // other machines), estimated from the shared quota, joins the token
-        // totals and the per-source rows as its own labelled row. The
-        // aggregates below (calls, input/output split, cost) stay local-only.
+        // totals and the per-source rows as its own labelled row. The other
+        // figures (calls, input/output split, cost) stay local-only.
         let elsewhere = claudeElsewhereEstimate(now: nowTs)
-        func withElsewhere(_ rows: [Database.ToolTotals], _ range: UsagePeriodRange) -> [Database.ToolTotals] {
-            guard let tokens = elsewhere?.tokens(from: range.start, to: range.end), tokens > 0 else { return rows }
-            return rows + [Database.ToolTotals(tool: ClaudeNonLocalEstimator.estimateToolLabel,
-                                               input: tokens, output: 0, cacheRead: 0,
-                                               cacheWrite: 0, cost: 0, count: 0)]
+        var periods: [UsagePeriodSlot: PeriodUsage] = [:]
+        for slot in UsagePeriodSlot.allCases {
+            let range = configuration.range(for: slot, now: now)
+            // The grouped rows already contain every total; deriving the
+            // period's totals avoids another aggregate scan.
+            let local = database.totalsByTool(from: range.start, to: range.end)
+            var byTool = local
+            if let tokens = elsewhere?.tokens(from: range.start, to: range.end), tokens > 0 {
+                byTool.append(Database.ToolTotals(tool: ClaudeNonLocalEstimator.estimateToolLabel,
+                                                  input: tokens, output: 0, cacheRead: 0,
+                                                  cacheWrite: 0, cost: 0, count: 0))
+            }
+            let cost = database.costBreakdown(from: range.start, to: range.end)
+            periods[slot] = PeriodUsage(
+                totals: Self.aggregate(local),
+                tokens: Self.totalTokens(byTool),
+                byTool: byTool,
+                models: database.modelAggregates(from: range.start, to: range.end),
+                cost: CostQuality(estimated: cost.estimated, actual: cost.actual,
+                                  deepseekActual: cost.deepseekActual, openrouterActual: cost.openrouterActual),
+                apiValue: database.apiValue(from: range.start, to: range.end))
         }
-        let byToolToday = withElsewhere(localToday, todayRange)
-        let byToolWeek = withElsewhere(localWeek, weekRange)
-        let byToolMonth = withElsewhere(localMonth, monthRange)
-        let byToolAll = withElsewhere(localAll, allRange)
         let dsBalances: [String: [(ts: Int64, value: Double)]] = [
             "CNY": database.deepSeekBalances(currency: "CNY", since: nowTs - BalanceRunway.lookback),
             "USD": database.deepSeekBalances(currency: "USD", since: nowTs - BalanceRunway.lookback),
         ]
         return LightSnapshot(
-            today: Self.aggregate(localToday),
-            week: Self.aggregate(localWeek),
-            month: Self.aggregate(localMonth),
-            all: Self.aggregate(localAll),
-            todayTokens: Self.totalTokens(byToolToday),
-            weekTokens: Self.totalTokens(byToolWeek),
-            monthTokens: Self.totalTokens(byToolMonth),
-            allTokens: Self.totalTokens(byToolAll),
-            byToolToday: byToolToday,
-            byToolWeek: byToolWeek,
-            byToolMonth: byToolMonth,
-            byToolAll: byToolAll,
-            modelAggsToday: database.modelAggregates(from: todayRange.start, to: todayRange.end),
-            modelAggsWeek: database.modelAggregates(from: weekRange.start, to: weekRange.end),
-            modelAggsMonth: database.modelAggregates(from: monthRange.start, to: monthRange.end),
-            modelAggsAll: database.modelAggregates(from: allRange.start, to: allRange.end),
-            costToday: costQuality(from: todayRange.start, to: todayRange.end),
-            costWeek: costQuality(from: weekRange.start, to: weekRange.end),
-            costMonth: costQuality(from: monthRange.start, to: monthRange.end),
-            costAll: costQuality(from: allRange.start, to: allRange.end),
-            apiValueToday: database.apiValue(from: todayRange.start, to: todayRange.end),
-            apiValueWeek: database.apiValue(from: weekRange.start, to: weekRange.end),
-            apiValueMonth: database.apiValue(from: monthRange.start, to: monthRange.end),
-            apiValueAll: database.apiValue(from: allRange.start, to: allRange.end),
+            periods: periods,
             subscriptions: database.subscriptions(),
             orCreditSamples: database.orCreditUsage(since: 0),
             deepSeekBalanceSamples: dsBalances,
@@ -346,11 +303,6 @@ final class UsageQueryService: @unchecked Sendable {
         let annualAggs = database.dailyAggregates(days: 371, now: now)
         return Snapshot(
             light: light,
-            // Model totals are computed once in the light snapshot.
-            modelAggs: light.modelAggsWeek,
-            modelAggsToday: light.modelAggsToday,
-            modelAggsMonth: light.modelAggsMonth,
-            modelAggsAll: light.modelAggsAll,
             // The overview renders 53 weeks (up to 371 calendar days).
             heatmap: Self.buildHeatmap(aggs: annualAggs),
             heatmapCost: Self.buildCostHeatmap(aggs: annualAggs))
@@ -358,8 +310,9 @@ final class UsageQueryService: @unchecked Sendable {
 
     /// Caller runs on `queue`.
     private func claudeElsewhereEstimate(now: Int64) -> ClaudeNonLocalEstimator.TokenEstimate? {
-        let key = "\(database.dataVersionKey())|\(database.claudeQuotaSampleMarker())|\(elsewhereSettledKey(now: now))|\(now / 300)"
+        let key = "\(database.claudeQuotaSampleMarker())|\(elsewhereSettledKey(now: now))|\(now / 300)"
         if let cached = cachedElsewhere, cached.key == key { return cached.estimate }
+        elsewhereComputations += 1
         let samples = database.claudeQuotaSamples(since: now - Database.claudeQuotaSampleRetention)
         let estimate = ClaudeNonLocalEstimator.tokenEstimate(
             samples: samples,

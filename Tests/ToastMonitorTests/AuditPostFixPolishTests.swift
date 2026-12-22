@@ -116,7 +116,7 @@ final class AuditPostFixPolishTests: XCTestCase {
         let roPath = FileManager.default.temporaryDirectory
             .appendingPathComponent("tm-ro-db-\(UUID().uuidString).sqlite").path
         let writer = Database.testInstance(path: roPath)
-        XCTAssertTrue(writer.isHealthyOpen)
+        XCTAssertNil(writer.openProblem)
         writer.close()
 
         try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: roPath)
@@ -132,7 +132,6 @@ final class AuditPostFixPolishTests: XCTestCase {
             defer { ro.close() }
             if case .readOnly? = ro.openProblem {
                 XCTAssertTrue(ro.isReadableOpen)
-                XCTAssertFalse(ro.isHealthyOpen)
             } else {
                 XCTFail("Expected .readOnly openProblem, got \(String(describing: ro.openProblem))")
             }

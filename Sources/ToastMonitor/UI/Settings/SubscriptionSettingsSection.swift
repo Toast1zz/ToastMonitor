@@ -113,7 +113,7 @@ struct SubscriptionSettingsSection: View {
         var parts = ["\(Format.money(sub.price))/\(SubscriptionMath.cycleSuffix(sub.cycle))",
                      "from \(Format.day(sub.startDate))"]
         if sub.endDate > 0 {
-            parts.append("to \(SubscriptionMath.dateStr(Date(timeIntervalSince1970: TimeInterval(sub.endDate))))")
+            parts.append("to \(Format.day(sub.endDate))")
         }
         return parts.joined(separator: " · ")
     }

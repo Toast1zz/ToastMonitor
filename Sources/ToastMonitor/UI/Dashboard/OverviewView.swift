@@ -13,26 +13,9 @@ struct OverviewView: View {
     @ObservedObject private var periodSettings = UsagePeriodSettings.shared
     @ObservedObject private var deepseek = DeepSeekBillingClient.shared
     @AppStorage(DeepSeekBilling.exchangeRateKey) private var cnyPerUSD = DeepSeekBilling.defaultCNYPerUSD
-    @State private var period: Period = .today
-
-    /// Page-wide period: the figures and the breakdowns follow it. The
-    /// heatmap (one year) is deliberately independent.
-    enum Period: String, CaseIterable, Identifiable {
-        case today = "Today"
-        case week = "7 Days"
-        case month = "30 Days"
-        case all = "All Time"
-        var id: String { rawValue }
-
-        var slot: UsagePeriodSlot {
-            switch self {
-            case .today: return .today
-            case .week: return .week
-            case .month: return .month
-            case .all: return .all
-            }
-        }
-    }
+    /// Page-wide: the figures and the breakdowns follow it. The heatmap (one
+    /// year) is deliberately independent.
+    @State private var period: UsagePeriodSlot = .today
 
     var body: some View {
         DashPage {
@@ -46,18 +29,18 @@ struct OverviewView: View {
                 statusLine
             }
             DashMetricRow {
-                DashMetric(label: "Tokens", value: Format.compact(periodTokens))
-                    .tmNumericTextTransition(value: Double(periodTokens))
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: periodTokens)
-                DashMetric(label: "Calls", value: Format.count(periodCalls))
+                DashMetric(label: "Tokens", value: Format.compact(usage.tokens))
+                    .tmNumericTextTransition(value: Double(usage.tokens))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: usage.tokens)
+                DashMetric(label: "Calls", value: Format.count(usage.totals.count))
                 DashMetric(label: "Actual Spend",
-                           value: actualSpendText,
-                           problem: deepseekSpendPending ? RowProblem(
+                           value: spend.text,
+                           problem: spend.deepseekPending ? RowProblem(
                                title: "DeepSeek billing not loaded",
                                detail: "Actual Spend leaves out DeepSeek's account billing for this period until it loads"
-                                   + (deepseek.state.spendError.map { " (\($0))" } ?? "")
+                                   + (deepseek.state.spendError.map { " (\($0.message))" } ?? "")
                                    + ". ToastMonitor tries again on its own.") : nil)
-                DashMetric(label: "API Value", value: apiValue > 0 ? Format.money(apiValue) : "—")
+                DashMetric(label: "API Value", value: usage.apiValue > 0 ? Format.money(usage.apiValue) : "—")
             }
             // The breakdowns absorb the window's spare height; a long model
             // list scrolls inside its card.
@@ -79,14 +62,14 @@ struct OverviewView: View {
         .task(id: period) {
             while !Task.isCancelled {
                 if activeTab == nil || activeTab == .overview {
-                    deepseek.loadSpendIfNeeded(for: period.slot, configuration: periodSettings.configuration)
+                    deepseek.loadSpendIfNeeded(for: period, configuration: periodSettings.configuration)
                 }
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: TMNotifications.dashboardVisibility)) { note in
             guard (note.object as? Bool) == true, activeTab == nil || activeTab == .overview else { return }
-            deepseek.loadSpendIfNeeded(for: period.slot, configuration: periodSettings.configuration)
+            deepseek.loadSpendIfNeeded(for: period, configuration: periodSettings.configuration)
         }
     }
 
@@ -98,84 +81,16 @@ struct OverviewView: View {
     /// The period is a filter on this page, so it is a segmented control:
     /// four peers, one always selected, all visible.
     private var periodControl: some View {
-        DashSegmented(selection: $period, options: Period.allCases,
-                      title: { periodSettings.configuration.label(for: $0.slot) },
+        DashSegmented(selection: $period, options: UsagePeriodSlot.allCases,
+                      title: { periodSettings.configuration.label(for: $0) },
                       accessibilityName: "Date range")
     }
 
-    private var periodTokens: Int64 {
-        switch period {
-        case .today: return app.todayTokens
-        case .week: return app.weekTokens
-        case .month: return app.monthTokens
-        case .all: return app.allTokens
-        }
-    }
+    private var usage: UsageQueryService.PeriodUsage { app.usage(period) }
 
-    private var periodRows: [Database.ToolTotals] {
-        switch period {
-        case .today: return app.byToolToday
-        case .week: return app.byToolWeek
-        case .month: return app.byToolMonth
-        case .all: return app.byToolAll
-        }
-    }
-
-    private var periodCalls: Int64 {
-        switch period {
-        case .today: return app.today.count
-        case .week: return app.week.count
-        case .month: return app.month.count
-        case .all: return app.all.count
-        }
-    }
-
-    private var periodCost: UsageQueryService.CostQuality {
-        switch period {
-        case .today: return app.costToday
-        case .week: return app.costWeek
-        case .month: return app.costMonth
-        case .all: return app.costAll
-        }
-    }
-
-    /// What these tokens are worth at API list prices (all tools, Hermes included).
-    private var apiValue: Double {
-        switch period {
-        case .today: return app.apiValueToday
-        case .week: return app.apiValueWeek
-        case .month: return app.apiValueMonth
-        case .all: return app.apiValueAll
-        }
-    }
-
-    /// Actual spend = non-OpenRouter billed cost + OpenRouter + amortized subscriptions.
-    private var actualSpend: Double {
-        let range = periodSettings.configuration.range(for: period.slot, now: Date())
-        let orUsage = app.openRouterSpend(since: range.start, current: orClient.state.creditsUsage)
-        let nonOpenRouterActual = max(0, periodCost.actual - periodCost.openrouterActual)
-        let effectiveOpenRouter = orClient.hasKey ? max(orUsage, periodCost.openrouterActual) : periodCost.openrouterActual
-        return nonOpenRouterActual + effectiveOpenRouter
-            + SubscriptionMath.amortized(slot: period.slot, configuration: periodSettings.configuration,
-                                         subscriptions: app.subscriptions)
-    }
-
-    /// Same composition as the popover's Spent chip: local billed cost,
-    /// OpenRouter and subscription amortization, plus DeepSeek's account-wide
-    /// billing where it is available (which replaces the matching local cost).
-    private var actualSpendText: String {
-        DeepSeekBilling.combinedSpend(
-            localUSD: actualSpend,
-            coveredLocalUSD: periodCost.deepseekActual,
-            spend: deepseek.spend(for: period.slot, configuration: periodSettings.configuration),
-            cnyPerUSD: cnyPerUSD)
-    }
-
-    private var deepseekSpendPending: Bool {
-        period != .all
-            && deepseek.state.kind == .platform
-            && (deepseek.spend(for: period.slot, configuration: periodSettings.configuration) == nil
-                || deepseek.stale(deepseek.state.spendUpdated, error: deepseek.state.spendError))
+    private var spend: PeriodSpend {
+        PeriodSpend(slot: period, configuration: periodSettings.configuration, app: app,
+                    openRouter: orClient, deepseek: deepseek, cnyPerUSD: cnyPerUSD)
     }
 
     private var statusLine: some View {
@@ -205,127 +120,32 @@ struct OverviewView: View {
         }
     }
 
-    /// 53-week geometry is keyed by calendar year and ordinal day. A day-only
-    /// key reused the prior year's grid when the app stayed open over New Year.
-    /// Timezone identifier joins the key: year/ordinal-day components depend on
-    /// the current zone, so a system zone change must rebuild the grid too.
-    @MainActor private static var cachedWeeks: [[Int64?]] = []
-    @MainActor private static var cachedWeeksKey: String = ""
-
     private var heatmapWeeks: [[Int64?]] {
-        let now = Date()
-        let calendar = Calendar.app
-        let components = calendar.dateComponents([.year], from: now)
-        let day = calendar.ordinality(of: .day, in: .year, for: now) ?? -1
-        let key = "\(components.year ?? 0)-\(day)-\(TimeZone.current.identifier)-\(periodSettings.weekStart.rawValue)"
-        guard Self.cachedWeeksKey != key else { return Self.cachedWeeks }
-        Self.cachedWeeks = Self.buildHeatmapWeeks(now: now, configuration: periodSettings.configuration)
-        Self.cachedWeeksKey = key
-        return Self.cachedWeeks
-    }
-
-    private static func buildHeatmapWeeks(now: Date,
-                                          configuration: UsagePeriodConfiguration) -> [[Int64?]] {
-        var weeks: [[Int64?]] = []
-        let calendar = configuration.configuredCalendar()
-        let weekStart = configuration.startOfConfiguredWeek(now, calendar: calendar)
-        for week in 0..<53 {
-            var column: [Int64?] = []
-            for day in 0..<7 {
-                guard let date = calendar.date(byAdding: .day, value: week * 7 + day - 52 * 7, to: weekStart) else {
-                    column.append(nil)
-                    continue
-                }
-                if date > now {
-                    // Future-day sentinel 0, distinct from a real zero-token day (drawn
-                    // fainter). Real keys are always positive, so 0 cannot collide.
-                    column.append(0)
-                } else {
-                    let components = calendar.dateComponents([.year, .month, .day], from: date)
-                    let key = (components.year ?? 0) * 10_000 + (components.month ?? 0) * 100 + (components.day ?? 0)
-                    column.append(Int64(key))
-                }
-            }
-            weeks.append(column)
-        }
-        return weeks
+        // Days still to come are 0, distinct from a real zero-token day (drawn
+        // fainter). Real keys are always positive, so 0 cannot collide.
+        HeatmapWeeks.weeks(53, now: Date(), configuration: periodSettings.configuration, future: 0)
     }
 
     // MARK: - Attribution
 
     private var toolItems: [ShareItem] {
-        toolRows(period).map {
-            ShareItem(name: $0.0, value: $0.1, color: $0.3)
-        }
+        usage.byTool.map {
+            ShareItem(name: ToolKind(rawValue: $0.tool)?.displayName ?? $0.tool,
+                      value: ToolKind.totalTokens($0), color: TMDesign.sourceColor($0.tool))
+        }.sorted { $0.value > $1.value }
     }
 
     private var modelItems: [ShareItem] {
-        // Use each AI maker's brand color (same rule as Popover & Analysis › By Model).
-        let (rows, providers) = modelRowsWithProviders(period)
-        let realRows = rows.filter { $0.0 != ClaudeNonLocalEstimator.estimateToolLabel }
-        let colors = TMDesign.modelColors(for: realRows.map(\.0), providersByDisplayName: providers)
-        return rows.map { row in
-            ShareItem(name: row.0,
-                      value: row.1,
-                      color: row.0 == ClaudeNonLocalEstimator.estimateToolLabel
-                          ? row.3
-                          : (colors[row.0] ?? row.3))
+        let ranking = ModelRanking.rank(usage.models)
+        let colors = ranking.colors()
+        // The off-Mac Claude estimate has no model; it ranks as its own row.
+        let estimates = usage.byTool.filter { ToolKind(rawValue: $0.tool) == nil }.map {
+            ShareItem(name: $0.tool, value: ToolKind.totalTokens($0), color: TMDesign.sourceColor($0.tool))
         }
-    }
-
-    private func modelRowsWithProviders(_ period: Period) -> (rows: [(String, Int64, Double, Color)], providers: [String: String]) {
-        let aggs: [Database.ModelAgg]
-        switch period {
-        case .today: aggs = app.modelAggsToday
-        case .week: aggs = app.modelAggs
-        case .month: aggs = app.modelAggsMonth
-        case .all: aggs = app.modelAggsAll
+        let models = ranking.ranked.map {
+            ShareItem(name: $0.name, value: $0.value, color: colors[$0.name] ?? TMDesign.accent)
         }
-        // The same model can be used by multiple tools, and one model can be
-        // logged under several ids ("deepseek-v4-flash" and
-        // "deepseek/deepseek-v4-flash"). Aggregate by what the reader sees so
-        // the ranking answers "which model" instead of leaking source details
-        // as duplicate labels.
-        var totals: [String: (tokens: Int64, cost: Double, color: Color)] = [:]
-        var providersByDisplay: [String: String] = [:]
-        for row in aggs {
-            let value = ToolKind.totalTokens(tool: row.tool, input: row.input, output: row.output, cacheRead: row.cacheRead)
-            let name = ModelName.display(row.model)
-            let provider = ModelProvider.name(for: row.model)
-            if providersByDisplay[name] == nil || providersByDisplay[name] == ModelProvider.other {
-                providersByDisplay[name] = provider
-            }
-            let previous = totals[name]
-            totals[name] = (
-                tokens: (previous?.tokens ?? 0) + value,
-                cost: (previous?.cost ?? 0) + row.cost,
-                color: previous?.color ?? ToolKind(rawValue: row.tool)?.color ?? TMDesign.accent
-            )
-        }
-        for row in periodRows where ToolKind(rawValue: row.tool) == nil {
-            let value = ToolKind.totalTokens(row)
-            guard value > 0 else { continue }
-            let previous = totals[row.tool]
-            totals[row.tool] = (
-                tokens: (previous?.tokens ?? 0) + value,
-                cost: (previous?.cost ?? 0) + row.cost,
-                color: TMDesign.sourceColor(row.tool)
-            )
-        }
-        let rows = totals.map { ($0.key, $0.value.tokens, $0.value.cost, $0.value.color) }
-            .sorted { $0.1 > $1.1 }
-        return (rows, providersByDisplay)
-    }
-
-    private func toolRows(_ period: Period) -> [(String, Int64, Double, Color)] {
-        periodRows.sorted {
-            ToolKind.totalTokens($0) > ToolKind.totalTokens($1)
-        }.map { row in
-            (ToolKind(rawValue: row.tool)?.displayName ?? row.tool,
-             ToolKind.totalTokens(row),
-             row.cost,
-             TMDesign.sourceColor(row.tool))
-        }
+        return (models + estimates.filter { $0.value > 0 }).sorted { $0.value > $1.value }
     }
 }
 
@@ -470,7 +290,6 @@ private struct HeatmapGrid: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Activity heatmap")
         .accessibilityValue(Text(accessibilitySummary))
-        .accessibilityHint("Use Tab or VoiceOver to browse each day's usage")
     }
 
     /// Card width, measured after layout; the cell size derives from it.

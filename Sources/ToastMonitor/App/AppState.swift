@@ -59,53 +59,11 @@ struct RefreshCoordinator {
 final class AppState: ObservableObject {
     static let shared = AppState()
 
+    /// One value, so a refresh publishes once.
     private struct UIState {
-        var today: Database.ToolTotals
-        var week: Database.ToolTotals
-        var month: Database.ToolTotals
-        var all: Database.ToolTotals
-        var todayTokens: Int64
-        var weekTokens: Int64
-        var monthTokens: Int64
-        var allTokens: Int64
-        var byToolToday: [Database.ToolTotals]
-        var byToolWeek: [Database.ToolTotals]
-        var byToolMonth: [Database.ToolTotals]
-        var byToolAll: [Database.ToolTotals]
-        var apiValueToday: Double
-        var apiValueWeek: Double
-        var apiValueMonth: Double
-        var apiValueAll: Double
-        var costToday: UsageQueryService.CostQuality
-        var costWeek: UsageQueryService.CostQuality
-        var costMonth: UsageQueryService.CostQuality
-        var costAll: UsageQueryService.CostQuality
-        var modelAggs: [Database.ModelAgg]
-        var modelAggsToday: [Database.ModelAgg]
-        var modelAggsMonth: [Database.ModelAgg]
-        var modelAggsAll: [Database.ModelAgg]
-        var heatmap: [Int64: Int64]
-        var heatmapCost: [Int64: Double]
-        var subscriptions: [Database.Subscription]
-        var orCreditSamples: [(ts: Int64, value: Double)]
-        var deepSeekBalanceSamples: [String: [(ts: Int64, value: Double)]]
-        var lastScan: Int64
-        var snapshotFetchedAt: Int64
-
-        init() {
-            let zero = Database.ToolTotals(tool: "all", input: 0, output: 0,
-                                           cacheRead: 0, cacheWrite: 0, cost: 0, count: 0)
-            let quality = UsageQueryService.CostQuality(estimated: 0, actual: 0)
-            today = zero; week = zero; month = zero; all = zero
-            todayTokens = 0; weekTokens = 0; monthTokens = 0; allTokens = 0
-            byToolToday = []; byToolWeek = []; byToolMonth = []; byToolAll = []
-            apiValueToday = 0; apiValueWeek = 0; apiValueMonth = 0; apiValueAll = 0
-            costToday = quality; costWeek = quality; costMonth = quality; costAll = quality
-            modelAggs = []; modelAggsToday = []; modelAggsMonth = []; modelAggsAll = []
-            heatmap = [:]; heatmapCost = [:]; subscriptions = []
-            orCreditSamples = []; deepSeekBalanceSamples = [:]
-            lastScan = 0; snapshotFetchedAt = 0
-        }
+        var light = UsageQueryService.LightSnapshot()
+        var heatmap: [Int64: Int64] = [:]
+        var heatmapCost: [Int64: Double] = [:]
     }
     @Published private var state = UIState()
     /// True only while a USER-initiated refresh is in flight.
@@ -116,50 +74,25 @@ final class AppState: ObservableObject {
     /// billing/reset settings change so secondary Dashboard views always reload.
     @Published private(set) var dataRevision: UInt64 = 0
 
-    // Read-only views of `state`; every write goes through refresh()'s
-    // single `state = next` publish.
-    var today: Database.ToolTotals { state.today }
-    var week: Database.ToolTotals { state.week }
-    var month: Database.ToolTotals { state.month }
-    var all: Database.ToolTotals { state.all }
-    var todayTokens: Int64 { state.todayTokens }
-    var weekTokens: Int64 { state.weekTokens }
-    var monthTokens: Int64 { state.monthTokens }
-    var allTokens: Int64 { state.allTokens }
-    var byToolToday: [Database.ToolTotals] { state.byToolToday }
-    var byToolWeek: [Database.ToolTotals] { state.byToolWeek }
-    var byToolMonth: [Database.ToolTotals] { state.byToolMonth }
-    var byToolAll: [Database.ToolTotals] { state.byToolAll }
-    var apiValueToday: Double { state.apiValueToday }
-    var apiValueWeek: Double { state.apiValueWeek }
-    var apiValueMonth: Double { state.apiValueMonth }
-    var apiValueAll: Double { state.apiValueAll }
-    var costToday: UsageQueryService.CostQuality { state.costToday }
-    var costWeek: UsageQueryService.CostQuality { state.costWeek }
-    var costMonth: UsageQueryService.CostQuality { state.costMonth }
-    var costAll: UsageQueryService.CostQuality { state.costAll }
-    var modelAggs: [Database.ModelAgg] { state.modelAggs }
-    var modelAggsToday: [Database.ModelAgg] { state.modelAggsToday }
-    var modelAggsMonth: [Database.ModelAgg] { state.modelAggsMonth }
-    var modelAggsAll: [Database.ModelAgg] { state.modelAggsAll }
+    func usage(_ slot: UsagePeriodSlot) -> UsageQueryService.PeriodUsage { state.light[slot] }
+    var subscriptions: [Database.Subscription] { state.light.subscriptions }
+    var lastScan: Int64 { state.light.lastScan }
+    var fetchedAt: Int64 { state.light.fetchedAt }
     var heatmap: [Int64: Int64] { state.heatmap }
     var heatmapCost: [Int64: Double] { state.heatmapCost }
-    var subscriptions: [Database.Subscription] { state.subscriptions }
-    var lastScan: Int64 { state.lastScan }
-    var snapshotFetchedAt: Int64 { state.snapshotFetchedAt }
 
     /// In-memory OpenRouter spend since `start`, computed from the snapshot's
     /// preloaded samples so SwiftUI views never touch SQLite during `body`.
     func openRouterSpend(since start: Int64, current: Double? = nil) -> Double {
-        OpenRouterSpend.since(start, samples: state.orCreditSamples, current: current)
+        OpenRouterSpend.since(start, samples: state.light.orCreditSamples, current: current)
     }
 
     func orCreditSamples(since start: Int64) -> [(ts: Int64, value: Double)] {
-        state.orCreditSamples.filter { $0.ts >= start }
+        state.light.orCreditSamples.filter { $0.ts >= start }
     }
 
     func deepSeekBalanceSamples(currency: String, since start: Int64) -> [(ts: Int64, value: Double)] {
-        (state.deepSeekBalanceSamples[currency] ?? []).filter { $0.ts >= start }
+        (state.light.deepSeekBalanceSamples[currency] ?? []).filter { $0.ts >= start }
     }
 
     private var publishedRevision: UUID?
@@ -167,7 +100,7 @@ final class AppState: ObservableObject {
     private var refreshCoordinator = RefreshCoordinator()
     /// When the in-flight snapshot load started. A load older than the
     /// watchdog threshold counts as stuck so the next refresh can retry;
-    /// otherwise refreshInFlight stays true forever, every didCollect and
+    /// otherwise the coordinator stays in flight forever, every didCollect and
     /// timer refresh is coalesced away, and the popover freezes.
     private static let refreshWatchdogSeconds: CFAbsoluteTime = 10
     private var popoverVisible = false
@@ -293,35 +226,7 @@ final class AppState: ObservableObject {
             guard self.publishedRevision != light.revision else { return }
             self.publishedRevision = light.revision
             var next = self.state
-            next.today = light.today
-            next.week = light.week
-            next.month = light.month
-            next.all = light.all
-            next.todayTokens = light.todayTokens
-            next.weekTokens = light.weekTokens
-            next.monthTokens = light.monthTokens
-            next.allTokens = light.allTokens
-            next.byToolToday = light.byToolToday
-            next.byToolWeek = light.byToolWeek
-            next.byToolMonth = light.byToolMonth
-            next.byToolAll = light.byToolAll
-            next.modelAggs = light.modelAggsWeek
-            next.modelAggsToday = light.modelAggsToday
-            next.modelAggsMonth = light.modelAggsMonth
-            next.modelAggsAll = light.modelAggsAll
-            next.costToday = light.costToday
-            next.costWeek = light.costWeek
-            next.costMonth = light.costMonth
-            next.costAll = light.costAll
-            next.apiValueToday = light.apiValueToday
-            next.apiValueWeek = light.apiValueWeek
-            next.apiValueMonth = light.apiValueMonth
-            next.apiValueAll = light.apiValueAll
-            next.subscriptions = light.subscriptions
-            next.orCreditSamples = light.orCreditSamples
-            next.deepSeekBalanceSamples = light.deepSeekBalanceSamples
-            next.lastScan = light.lastScan
-            next.snapshotFetchedAt = light.fetchedAt
+            next.light = light
             if let complete {
                 next.heatmap = complete.heatmap
                 next.heatmapCost = complete.heatmapCost
@@ -330,10 +235,10 @@ final class AppState: ObservableObject {
             self.dataRevision &+= 1
             if DebugLog.enabled {
                 NSLog("[ToastMonitor][refresh] publish today=%lld (codex %lld) turns=%d",
-                      light.todayTokens,
-                      (light.byToolToday.first { $0.tool == "codex" }?.input ?? 0)
-                        + (light.byToolToday.first { $0.tool == "codex" }?.output ?? 0),
-                      light.byToolToday.reduce(0) { $0 + $1.count })
+                      light[.today].tokens,
+                      (light[.today].byTool.first { $0.tool == "codex" }?.input ?? 0)
+                        + (light[.today].byTool.first { $0.tool == "codex" }?.output ?? 0),
+                      light[.today].byTool.reduce(0) { $0 + $1.count })
             }
         }
 

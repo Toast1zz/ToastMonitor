@@ -86,8 +86,7 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     /// Settings key controlling whether the panel auto-closes when it loses
     /// focus (e.g. clicking another window or app). Default (unset) is
-    /// "0" — stay open until the status button, Esc or the in-panel close
-    /// affordance dismisses it.
+    /// "0" — stay open until the status button or Esc dismisses it.
     static let dismissOnResignKey = "popover_dismiss_on_resign"
 
     /// `true` restores the classic transient behavior: resigning key closes

@@ -104,7 +104,7 @@ final class CredentialLifecycleTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertFalse(client.hasKey)
         XCTAssertEqual(client.state.usage, 0)
-        XCTAssertEqual(client.state.error, "API key not configured")
+        XCTAssertEqual(client.state.error?.message, "API key not configured")
     }
 
     func testOpenRouterDeleteFailureKeepsConfiguredKeyAndError() {
@@ -115,7 +115,7 @@ final class CredentialLifecycleTests: XCTestCase {
         KeychainStore.deleteImpl = { _, _ in errSecAuthFailed }
         XCTAssertFalse(client.setKey(nil))
         XCTAssertTrue(client.hasKey)
-        XCTAssertEqual(client.state.error, "Keychain delete failed — API key still stored")
+        XCTAssertEqual(client.state.error?.message, "Keychain delete failed — API key still stored")
     }
     func testKeychainDeletionTreatsMissingItemsAsSuccess() {
         _ = fixture()
@@ -168,7 +168,7 @@ final class CredentialLifecycleTests: XCTestCase {
         pending?.respond("failure", status: 500)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertFalse(client.configured)
-        XCTAssertEqual(client.state.error, "Not configured")
+        XCTAssertEqual(client.state.error?.message, "Not configured")
         XCTAssertFalse(client.state.isLoading)
     }
 
@@ -179,7 +179,7 @@ final class CredentialLifecycleTests: XCTestCase {
         KeychainStore.deleteImpl = { _, _ in errSecAuthFailed }
         client.clear()
         XCTAssertTrue(client.configured)
-        XCTAssertTrue(client.state.error?.contains("Keychain delete failed") == true)
+        XCTAssertTrue(client.state.error?.message.contains("Keychain delete failed") == true)
     }
 
     func testGoLateCredentialReadCannotReplaceProvisionedCredentials() async throws {
@@ -225,7 +225,7 @@ final class CredentialLifecycleTests: XCTestCase {
         for request in pending { request.respond("failure", status: 500) }
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertFalse(client.state.configured)
-        XCTAssertEqual(client.state.error, "Not configured")
+        XCTAssertEqual(client.state.error?.message, "Not configured")
         XCTAssertFalse(client.state.isLoading)
     }
 
@@ -237,7 +237,7 @@ final class CredentialLifecycleTests: XCTestCase {
         KeychainStore.deleteImpl = { _, _ in errSecAuthFailed }
         client.clear()
         XCTAssertTrue(client.state.configured)
-        XCTAssertTrue(client.state.error?.contains("Keychain delete failed") == true)
+        XCTAssertTrue(client.state.error?.message.contains("Keychain delete failed") == true)
     }
 
     func testCommandCodeLateCookieReadCannotReplaceProvisionedCookie() async throws {

@@ -42,10 +42,7 @@ struct UsageAnalysisView: View {
         case tokens, calls, cost, cache
     }
 
-    struct TableSort: Equatable {
-        var column: SortColumn
-        var ascending: Bool
-    }
+    typealias TableSort = DashSort<SortColumn>
 
     @State private var range: Range = .d30
     @State private var grouping: Grouping = .byTool
@@ -273,71 +270,38 @@ struct UsageAnalysisView: View {
 
     private func loadWindow(days: Int, grouping: Grouping, range: Range, existingColors: [String: Color],
                             showSpinner: Bool, requestID: UUID) {
+        @MainActor func finish(_ build: @escaping @Sendable () -> (AnalysisData, [String: Color])) {
+            guard loadID == requestID else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let (built, colors) = build()
+                DispatchQueue.main.async {
+                    guard loadID == requestID else { return }
+                    isLoading = false
+                    modelColors = colors
+                    analysis = built
+                    if showSpinner || (hoveredDay.map { built.tokenByDay[$0] == nil && built.costByDay[$0] == nil } ?? false) {
+                        hoveredDay = nil
+                    }
+                    readinessChanged?(true)
+                }
+            }
+        }
         if grouping == .byTool {
             UsageQueryService.shared.loadDailyAggs(days: days) { aggs in
-                guard loadID == requestID else { return }
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let built = Self.build(aggs: aggs, modelAggs: [],
-                                           grouping: grouping, range: range, days: days,
-                                           modelColors: existingColors)
-                    DispatchQueue.main.async {
-                        guard loadID == requestID else { return }
-                        isLoading = false
-                        self.analysis = built
-                        if showSpinner || (self.hoveredDay.map { built.tokenByDay[$0] == nil && built.costByDay[$0] == nil } ?? false) {
-                            self.hoveredDay = nil
-                        }
-                        readinessChanged?(true)
-                    }
+                finish {
+                    (Self.build(aggs: aggs, modelAggs: [], grouping: grouping, range: range, days: days,
+                                modelColors: existingColors), existingColors)
                 }
             }
         } else {
             UsageQueryService.shared.loadDailyAggsByModel(days: days) { aggs in
-                guard loadID == requestID else { return }
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let colors = Self.assignModelColors(aggs)
-                    let built = Self.build(aggs: [], modelAggs: aggs,
-                                           grouping: grouping, range: range, days: days,
-                                           modelColors: colors)
-                    DispatchQueue.main.async {
-                        guard loadID == requestID else { return }
-                        isLoading = false
-                        self.modelColors = colors
-                        self.analysis = built
-                        if showSpinner || (self.hoveredDay.map { built.tokenByDay[$0] == nil && built.costByDay[$0] == nil } ?? false) {
-                            self.hoveredDay = nil
-                        }
-                        readinessChanged?(true)
-                    }
+                finish {
+                    let colors = ModelRanking.rank(aggs.lazy.map { (model: $0.model, value: $0.totalTokens) }).colors()
+                    return (Self.build(aggs: [], modelAggs: aggs, grouping: grouping, range: range, days: days,
+                                       modelColors: colors), colors)
                 }
             }
         }
-    }
-
-    /// Rank models by total tokens (descending) and hand each the next
-    /// palette color — the top model gets the first color, no collisions.
-    nonisolated private static func assignModelColors(_ aggs: [(day: Int64, model: String, input: Int64, output: Int64, cacheRead: Int64, cost: Double, count: Int64, totalTokens: Int64, cacheWrite: Int64)]) -> [String: Color] {
-        var totals: [String: Int64] = [:]
-        var providersByDisplay: [String: String] = [:]
-        for row in aggs {
-            let display = ModelName.display(row.model)
-            totals[display, default: 0] += row.totalTokens
-            let provider = ModelProvider.name(for: row.model)
-            if providersByDisplay[display] == nil || providersByDisplay[display] == ModelProvider.other {
-                providersByDisplay[display] = provider
-            }
-        }
-        let ranked = totals.sorted { $0.value > $1.value }.map(\.key)
-        return TMDesign.modelColors(for: ranked, providersByDisplayName: providersByDisplay)
-    }
-
-
-    nonisolated private static func date(fromDayKey key: Int64) -> Date? {
-        var c = DateComponents()
-        c.year = Int(key) / 10_000
-        c.month = (Int(key) / 100) % 100
-        c.day = Int(key % 100)
-        return Calendar.app.date(from: c)
     }
 
     /// The day at `index` slices from the start of the window, if in range.
@@ -345,12 +309,7 @@ struct UsageAnalysisView: View {
         guard index >= 0, index < data.days,
               let date = Calendar.app.date(byAdding: .day, value: index, to: data.xDomain.lowerBound)
         else { return nil }
-        return dayKey(for: date)
-    }
-
-    private static func dayKey(for date: Date) -> Int64 {
-        let c = Calendar.app.dateComponents([.year, .month, .day], from: date)
-        return Int64((c.year ?? 0) * 10_000 + (c.month ?? 0) * 100 + (c.day ?? 0))
+        return Calendar.app.dayKey(for: date)
     }
 
     /// One pass: per-day × name token sums, per-name totals and per-day cost —
@@ -407,7 +366,7 @@ struct UsageAnalysisView: View {
         var tokenPoints: [ChartPoint] = []
         var costPoints: [ChartPoint] = []
         for d in dayOrder {
-            guard let date = date(fromDayKey: d) else { continue }
+            guard let date = Calendar.app.date(fromDayKey: d) else { continue }
             var tokens: [String: Double] = [:]
             var cost: [String: Double] = [:]
             for name in orderedNames {
@@ -543,7 +502,7 @@ struct UsageAnalysisView: View {
                             .foregroundStyle(by: .value(groupName, p.label))
                             .clipShape(DashBarSegmentShape(topRadius: topSegmentIDs.contains(p.id) ? 2.5 : 0))
                     }
-                    if let key = hoveredDay, let date = Self.date(fromDayKey: key), byDay[key] != nil {
+                    if let key = hoveredDay, let date = Calendar.app.date(fromDayKey: key), byDay[key] != nil {
                         RuleMark(x: .value("Day", date, unit: .day))
                             .lineStyle(StrokeStyle(lineWidth: 1))
                             .foregroundStyle(Color.primary.opacity(0.14))
@@ -599,7 +558,7 @@ struct UsageAnalysisView: View {
                                     }
                                 }
                             if let key = hoveredDay, let segments = byDay[key],
-                               let date = Self.date(fromDayKey: key) {
+                               let date = Calendar.app.date(fromDayKey: key) {
                                 let index = Calendar.app.dateComponents(
                                     [.day], from: data.xDomain.lowerBound, to: date).day ?? 0
                                 let centerX = plot.origin.x + (CGFloat(index) + 0.5) * dayWidth
@@ -714,28 +673,7 @@ struct UsageAnalysisView: View {
     }
 
     private func sortHeader(_ title: String, _ column: SortColumn) -> some View {
-        let active = sort?.column == column
-        let ascending = sort?.ascending ?? false
-        return Button {
-            sort = active
-                ? TableSort(column: column, ascending: !ascending)
-                : TableSort(column: column, ascending: false)
-        } label: {
-            // The title alone sets the width, so it ends where the numbers
-            // under it end; the sort chevron hangs into the column gap.
-            Text(title)
-                .lineLimit(1)
-                .overlay(alignment: .trailing) {
-                    Image(systemName: active && ascending ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 8, weight: .bold))
-                        .opacity(active ? 1 : 0)
-                        .alignmentGuide(.trailing) { $0[.leading] - 3 }
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityValue(active ? (ascending ? "Ascending" : "Descending") : "")
-        .accessibilityAddTraits(active ? .isSelected : [])
+        DashSortHeader(title: title, column: column, sort: $sort)
     }
 
     private func detailsGrid(_ rows: [AggregateRow]) -> some View {
@@ -789,7 +727,7 @@ struct UsageAnalysisView: View {
                         .foregroundStyle(TMDesign.quiet)
                         .frame(width: 56, alignment: .trailing)
                     HStack(spacing: 8) {
-                        DashUsageBar(fillPercent: r.ratio * 100, tint: r.color, height: 5)
+                        UsageBar(fillPercent: r.ratio * 100, tint: r.color, height: 5)
                             .frame(width: 84)
                         Text(String(format: "%.1f%%", r.ratio * 100))
                             .foregroundStyle(TMDesign.quiet)

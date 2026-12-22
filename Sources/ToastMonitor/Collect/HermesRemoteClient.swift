@@ -14,8 +14,7 @@ import Darwin
 ///  - claude:   per-turn events (real ts) — direct insert
 ///  - codex:    per-turn events (real ts) — direct insert
 ///
-/// Event IDs provide idempotency; timestamp watermarks are retained only for
-/// diagnostics and never exclude a valid per-turn event.
+/// Event IDs alone provide idempotency, so a late per-turn event still counts.
 final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
     static let shared = HermesRemoteClient()
     static let maxFeedURLLength = 2_048
@@ -335,8 +334,7 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
                     self.publishStatus { $0.error = "Redirect to a disallowed address rejected" }
                     return
                 }
-                // Reject oversized responses from the Content-Length header
-                // before the body finishes buffering.
+                // Oversized responses are refused, not parsed.
                 if http.expectedContentLength > Int64(Self.maxFeedBytes) {
                     self.publishStatus { $0.error = "Response too large (>10MB)" }
                     return
@@ -403,13 +401,6 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
             .prefix(8).map { String(format: "%02x", $0) }.joined()
         let sourceInstance = "remote:\(sourceDigest)"
 
-        // Retain a monotonic watermark for diagnostics and migration
-        // visibility, but never use it to decide whether a per-turn event is
-        // eligible: event_id is the durable deduplication boundary.
-        struct Cursor {
-            var ts: Int64
-            var eventID: String
-        }
         struct HermesSubCounters {
             var input: Int64
             var output: Int64
@@ -431,7 +422,6 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
         var turns: [TurnRecord] = []
         var sessions: [String: SessionInfo] = [:]
         var hermesRoutes: [String: HermesRoute] = [:]
-        var pendingWatermarks: [ToolKind: Cursor] = [:]
         var seenRemoteTools: Set<String> = []
         var unknownTools = 0
         var malformedRows = 0
@@ -443,21 +433,9 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
         })
         var runningOpenCode: [String: (tool: String, input: Int64, output: Int64, reasoning: Int64, cacheRead: Int64, cacheWrite: Int64, cost: Double)] = [:]
         let nowTs = Int64(Date().timeIntervalSince1970)
-        // Feed rows outside this window are rejected (a future-dated row
-        // would poison the monotonic watermark and blind per-turn tools).
+        // Feed rows outside this window are rejected.
         let tsLower = nowTs - 10 * 366 * 86400
         let tsUpper = nowTs + 24 * 3600
-
-        func updateWatermark(_ tool: ToolKind, lastSeen: Int64, eventID: String) {
-            let candidate = Cursor(ts: min(lastSeen, nowTs), eventID: eventID)
-            if let previous = pendingWatermarks[tool] {
-                if candidate.ts > previous.ts || (candidate.ts == previous.ts && candidate.eventID > previous.eventID) {
-                    pendingWatermarks[tool] = candidate
-                }
-            } else {
-                pendingWatermarks[tool] = candidate
-            }
-        }
 
         for row in rows {
             // Unknown tools are rejected, never silently treated as Hermes.
@@ -586,7 +564,6 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
                         subRows: [subKey: subSample],
                         firstSeen: firstSeenS, lastSeen: lastSeenS)
                 }
-                updateWatermark(.hermes, lastSeen: lastSeenS, eventID: fallbackID)
             case .opencode:
                 let totalsKey = "opencode|\(sessionID)"
                 let prev = runningOpenCode[totalsKey] ?? totals[totalsKey]
@@ -622,8 +599,8 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
                                         cacheRead: safeRead, cacheWrite: safeWrite,
                                         cost: safeCost, updated: lastSeenS)
                 // Always derive cumulative delta event_id from post-step counters
-                // rather than reusing a static row["event_id"], which would drop
-                // subsequent deltas via ON CONFLICT DO NOTHING.
+                // rather than reusing a static row["event_id"], which would merge
+                // later deltas into the first one.
                 let deltaEventID = "opencode-remote:\(sessionID):\(lastSeenS):\(safeInput):\(safeOutput):\(safeReasoning):\(safeRead):\(safeWrite)"
                 let dTokens = dInput + dOutput + dReasoning + dCacheRead + dCacheWrite
                 if dTokens > 0 {
@@ -640,7 +617,6 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
                                             provider: provider, sourceInstance: sourceInstance,
                                             eventID: deltaEventID, costQuality: quality))
                 }
-                updateWatermark(.opencode, lastSeen: lastSeenS, eventID: deltaEventID)
             default:
                 let dTokens = input + output + reasoning + cacheRead + cacheWrite
                 if dTokens > 0 {
@@ -667,7 +643,6 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
                                             provider: provider, sourceInstance: sourceInstance,
                                             eventID: fallbackID, costQuality: quality))
                 }
-                updateWatermark(tool, lastSeen: lastSeenS, eventID: fallbackID)
             }
         }
 
@@ -725,11 +700,7 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
             }
         }
 
-        for (tool, value) in pendingWatermarks {
-            staged.setSetting("remote_watermark_\(tool.rawValue)", "\(value.ts)")
-        }
-
-        // Atomic commit: validate baselines + turns + sessions + cumulative baselines + watermarks.
+        // Atomic commit: validate baselines + turns + sessions + cumulative baselines.
         var insertedTurnCount = 0
         var importedByTool: [String: Int] = [:]
         let ok = database.inTransaction {
@@ -744,7 +715,7 @@ final class HermesRemoteClient: ObservableObject, @unchecked Sendable {
         }
         guard Configuration(database) == configuration else { return }
         guard ok else {
-            publishStatus { $0.error = "Import transaction failed, watermark not advanced" }
+            publishStatus { $0.error = "Could not save the remote usage; the next poll tries again" }
             return
         }
         let finalInsertedTurnCount = insertedTurnCount

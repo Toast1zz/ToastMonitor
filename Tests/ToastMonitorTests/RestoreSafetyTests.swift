@@ -28,6 +28,12 @@ final class RestoreSafetyTests: XCTestCase {
         XCTAssertEqual(sqlite3_exec(handle, sql, nil, nil, nil), SQLITE_OK)
     }
 
+    /// Makes the live store differ from the backup, so a restore is visible.
+    private func emptyLiveStore() {
+        execute("DELETE FROM turns;", at: directory + "/live.db")
+        XCTAssertEqual(database.turnCount(), 0)
+    }
+
     func testRejectsSameTableNamesWithWrongColumnsBeforeReplacingData() {
         let path = directory + "/foreign.db"
         for table in ["turns", "sessions", "scan_state", "session_totals", "openrouter_snapshots",
@@ -57,7 +63,7 @@ final class RestoreSafetyTests: XCTestCase {
         let path = directory + "/old.db"
         XCTAssertTrue(database.backup(to: path))
         execute("PRAGMA user_version=1; ALTER TABLE turns DROP COLUMN reasoning_tokens;", at: path)
-        XCTAssertTrue(database.clearAllData())
+        emptyLiveStore()
         XCTAssertTrue(database.restore(from: path))
         XCTAssertEqual(database.turnCount(), 1)
         var handle: OpaquePointer?
@@ -91,7 +97,7 @@ final class RestoreSafetyTests: XCTestCase {
     func testManagedRestoreCreatesPrivateRecoverySnapshot() throws {
         let backups = URL(fileURLWithPath: directory).appendingPathComponent("backups")
         let source = try XCTUnwrap(DataMaintenance.createBackup(label: "manual", database: database, backupDirectory: backups))
-        XCTAssertTrue(database.clearAllData())
+        emptyLiveStore()
         let snapshot = try XCTUnwrap(DataMaintenance.restoreWithReceipt(backupPath: source,
             database: database, backupDirectory: backups))
         XCTAssertTrue((snapshot as NSString).lastPathComponent.hasPrefix("toastmonitor-pre-restore-"))

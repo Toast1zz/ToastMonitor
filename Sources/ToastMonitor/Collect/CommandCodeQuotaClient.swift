@@ -22,32 +22,18 @@ final class CommandCodeQuotaClient: ObservableObject {
     /// Keychain account used for the full `Cookie:` header value.
     nonisolated static let keychainAccount = "commandcode-cookie"
 
-    /// The three Better Auth session cookie names the app accepts. Provisioning
-    /// stores whatever the user pastes as the full Cookie header; this list is
-    /// only used for the token-only convenience form.
-    ///
-    /// The live API uses Command Code's production prefix, not the stock
-    /// Better Auth name; bare tokens are wrapped in the first entry.
-    static let sessionCookieNames = [
-        "__Secure-commandcode_prod_.session_token",
-        "__Host-commandcode_prod_.session_token",
-        "__Secure-better-auth.session_token",
-        "better-auth.session_token",
-    ]
-
     struct State {
         var configured = false
         var planID: String?
         var planName: String?
         var monthlyCreditsRemaining: Double?
         var monthlyCreditsTotal: Double?
-        var monthlyCreditsUsed: Double?
         var monthlyUsedPercent: Double?
         var purchasedCredits: Double?
         var billingPeriodEnd: Date?
         var subscriptionStatus: String?
         var lastSync: Int64 = 0
-        var error: String?
+        var error: ServiceError?
         var isLoading = false
     }
 
@@ -98,7 +84,7 @@ final class CommandCodeQuotaClient: ObservableObject {
     @discardableResult
     func provision(cookie raw: String) -> Bool {
         guard let normalized = Self.normalizedCookie(raw) else {
-            state.error = "Invalid cookie"
+            state.error = ServiceError("Invalid cookie")
             return false
         }
         let res = KeychainStore.setWithStatus(normalized, account: Self.keychainAccount, allowPrompt: true)
@@ -108,7 +94,7 @@ final class CommandCodeQuotaClient: ObservableObject {
     @discardableResult
     func provisionAsync(cookie raw: String) async -> Bool {
         guard let normalized = Self.normalizedCookie(raw) else {
-            state.error = "Invalid cookie"
+            state.error = ServiceError("Invalid cookie")
             return false
         }
         let account = Self.keychainAccount
@@ -129,8 +115,8 @@ final class CommandCodeQuotaClient: ObservableObject {
         }
         keychainLocked = locked
         state.error = keychainLocked
-            ? "Keychain locked or access denied — cookie not saved"
-            : "Keychain write failed — cookie not saved"
+            ? ServiceError(.keychain, "Keychain locked or access denied — cookie not saved")
+            : ServiceError(.keychain, "Keychain write failed — cookie not saved")
         return false
     }
 
@@ -138,11 +124,11 @@ final class CommandCodeQuotaClient: ObservableObject {
     func clear() -> Bool {
         invalidateInFlight()
         guard KeychainStore.delete(account: Self.keychainAccount, allowPrompt: true) else {
-            state.error = "Keychain delete failed — cookie still stored"
+            state.error = ServiceError(.keychain, "Keychain delete failed — cookie still stored")
             return false
         }
         state = State()
-        state.error = "Not configured"
+        state.error = ServiceError(.notConfigured, "Not configured")
         keychainLocked = false
         return true
     }
@@ -155,11 +141,11 @@ final class CommandCodeQuotaClient: ObservableObject {
             KeychainStore.delete(account: account, allowPrompt: true)
         }.value
         guard ok else {
-            state.error = "Keychain delete failed — cookie still stored"
+            state.error = ServiceError(.keychain, "Keychain delete failed — cookie still stored")
             return false
         }
         state = State()
-        state.error = "Not configured"
+        state.error = ServiceError(.notConfigured, "Not configured")
         keychainLocked = false
         return true
     }
@@ -203,8 +189,8 @@ final class CommandCodeQuotaClient: ObservableObject {
                     self.inFlight = false
                     self.state.configured = false
                     self.state.error = self.keychainLocked
-                        ? "Keychain locked or access denied — reauthorize to refresh"
-                        : "Not configured"
+                        ? ServiceError(.keychain, "Keychain locked or access denied — reauthorize to refresh")
+                        : ServiceError(.notConfigured, "Not configured")
                     self.state.isLoading = false
                     return
                 }
@@ -277,11 +263,11 @@ final class CommandCodeQuotaClient: ObservableObject {
             // failed at the HTTP layer, report it and keep the old snapshot.
             switch (creditsResult, subsResult) {
             case (.failure(let creditsError), _):
-                self.state.error = Self.message(for: creditsError)
+                self.state.error = Self.serviceError(for: creditsError)
                 self.backoff.failed()
                 return
             case (_, .failure(let subsError)):
-                self.state.error = Self.message(for: subsError)
+                self.state.error = Self.serviceError(for: subsError)
                 self.backoff.failed()
                 return
             default:
@@ -291,7 +277,7 @@ final class CommandCodeQuotaClient: ObservableObject {
                   case .success(let subsData)? = subsResult else {
                 // Defensive: both endpoints completed (group notified) but a
                 // result is missing — never leave a stuck Loading state.
-                self.state.error = "Billing request failed"
+                self.state.error = ServiceError("Billing request failed")
                 self.backoff.failed()
                 return
             }
@@ -302,7 +288,7 @@ final class CommandCodeQuotaClient: ObservableObject {
     }
 
     enum HTTPError: Equatable, Error {
-        case transport(String)
+        case transport(ServiceError)
         case redirect(Int)
         case status(Int)
         case parse
@@ -312,10 +298,10 @@ final class CommandCodeQuotaClient: ObservableObject {
     nonisolated static func validate(data: Data?, response: URLResponse?, error: Error?)
         -> Result<Data, HTTPError> {
         if let error {
-            return .failure(.transport(error.localizedDescription))
+            return .failure(.transport(.transport(error)))
         }
         guard let http = response as? HTTPURLResponse else {
-            return .failure(.transport("No HTTP response"))
+            return .failure(.transport(.noResponse))
         }
         if (300..<400).contains(http.statusCode) {
             return .failure(.redirect(http.statusCode))
@@ -330,21 +316,15 @@ final class CommandCodeQuotaClient: ObservableObject {
         return .success(data)
     }
 
-    nonisolated static func message(for error: HTTPError) -> String {
+    nonisolated static func serviceError(for error: HTTPError) -> ServiceError {
         switch error {
-        case .transport(let message):
-            return message
-        case .redirect(let code):
-            return "Redirect rejected (HTTP \(code))"
+        case .transport(let error): return error
+        case .redirect(let code): return .redirect(code)
         case .status(let code):
-            if code == 401 || code == 403 {
-                return "Studio session expired — reconfigure"
-            }
-            return "Command Code billing API HTTP \(code)"
-        case .parse:
-            return "Failed to parse billing response"
-        case .tooLarge:
-            return "Billing response too large"
+            return .http(code, code == 401 || code == 403
+                ? "Studio session expired — reconfigure" : "Command Code billing API HTTP \(code)")
+        case .parse: return ServiceError("Failed to parse billing response")
+        case .tooLarge: return ServiceError("Billing response too large")
         }
     }
 
@@ -385,7 +365,7 @@ final class CommandCodeQuotaClient: ObservableObject {
                 status = rawStatus
             }
             if let raw = data["currentPeriodEnd"] as? String,
-               let date = Self.isoDate(raw) {
+               let date = ISODate.parse(raw) {
                 periodEnd = date
             }
         }
@@ -413,14 +393,6 @@ final class CommandCodeQuotaClient: ObservableObject {
         return d
     }
 
-    nonisolated static func isoDate(_ raw: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = formatter.date(from: raw) { return d }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: raw)
-    }
-
     /// Core computation: used = total − remaining, clamped to 0…100%.
     nonisolated static func computeUsed(remaining: Double?, total: Double?) -> (used: Double?, percent: Double?)? {
         guard let remaining, let total, total > 0, remaining.isFinite, total.isFinite else {
@@ -440,9 +412,9 @@ final class CommandCodeQuotaClient: ObservableObject {
     private func apply(_ result: Result<Parsed, HTTPError>) {
         guard case .success(let parsed) = result else {
             if case .failure(let error) = result {
-                state.error = Self.message(for: error)
+                state.error = Self.serviceError(for: error)
             } else {
-                state.error = Self.message(for: .parse)
+                state.error = Self.serviceError(for: .parse)
             }
             backoff.failed()
             return
@@ -465,10 +437,8 @@ final class CommandCodeQuotaClient: ObservableObject {
                 state.monthlyCreditsTotal = total
                 if let computed = Self.computeUsed(remaining: parsed.monthlyCreditsRemaining,
                                                    total: total) {
-                    state.monthlyCreditsUsed = computed.used
                     state.monthlyUsedPercent = computed.percent
                 } else {
-                    state.monthlyCreditsUsed = nil
                     state.monthlyUsedPercent = nil
                 }
                 state.error = nil
@@ -477,25 +447,22 @@ final class CommandCodeQuotaClient: ObservableObject {
                 // but no percentage and no fabricated allowance.
                 state.planName = nil
                 state.monthlyCreditsTotal = nil
-                state.monthlyCreditsUsed = nil
                 state.monthlyUsedPercent = nil
-                state.error = "Unknown Command Code plan: \(planID)"
+                state.error = ServiceError("Unknown Command Code plan: \(planID)")
             }
         } else if parsed.monthlyCreditsRemaining == nil {
             state.planID = nil
             state.planName = nil
             state.monthlyCreditsTotal = nil
-            state.monthlyCreditsUsed = nil
             state.monthlyUsedPercent = nil
-            state.error = "Missing monthly credits"
+            state.error = ServiceError("Missing monthly credits")
         } else {
             // Credits present but no subscription object (data: null).
             state.planID = nil
             state.planName = nil
             state.monthlyCreditsTotal = nil
-            state.monthlyCreditsUsed = nil
             state.monthlyUsedPercent = nil
-            state.error = "Credits available, no subscription plan"
+            state.error = ServiceError("Credits available, no subscription plan")
         }
     }
 }

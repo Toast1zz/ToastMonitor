@@ -227,11 +227,11 @@ final class AuditWave4RegressionTests: XCTestCase {
         XCTAssertEqual(db.sessionCount(tool: nil, search: "NeedleProject"), 1)
     }
 
-    // MARK: - P3-7: ShareBar excludes 0-token items and stays bounded within availableWidth
+    // MARK: - P3-7: share bar widths stay bounded within availableWidth
 
-    func testShareBarSegmentWidthsExcludeZerosAndStayWithinBounds() {
-        XCTAssertEqual(ShareBar.segmentWidths(values: [0, 100], availableWidth: 200).count, 1)
-        let widths = ShareBar.segmentWidths(values: [1_000_000, 1, 1, 1, 1], availableWidth: 100, gap: 2)
+    func testShareBarWidthsStayWithinBounds() {
+        XCTAssertEqual(SourceBar.widths(for: [100], in: 200), [200])
+        let widths = SourceBar.widths(for: [1_000_000, 1, 1, 1, 1], in: 100)
         XCTAssertEqual(widths.count, 5)
         let gapsTotal = CGFloat(widths.count - 1) * 2
         XCTAssertLessThanOrEqual(widths.reduce(0, +) + gapsTotal, 100.001)

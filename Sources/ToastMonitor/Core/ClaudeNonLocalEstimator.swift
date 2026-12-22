@@ -46,7 +46,7 @@ enum ClaudeNonLocalEstimator {
     static let sameWindowTolerance: Int64 = 3600
     // MARK: - Token estimate
 
-    /// Tokens attributed to non-local use, placed at the middle of the idle
+    /// Tokens attributed to non-local use, placed at the middle of the
     /// interval they were inferred from so period totals can bucket them.
     struct TokenEvent: Equatable {
         let ts: Int64
