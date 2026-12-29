@@ -98,6 +98,12 @@ enum AccountConnection {
         return client.enabled && (client.state.configured || client.state.lastSync > 0)
     }
 
+    /// A failing key stays connected so its row can show the error.
+    static var vercel: Bool {
+        let state = VercelTokenPassClient.shared.state
+        return state.configured || state.lastSync > 0 || state.error != nil
+    }
+
     static var openRouter: Bool { OpenRouterClient.shared.hasKey }
 
     static var deepSeek: Bool { DeepSeekBillingClient.shared.state.kind != nil }

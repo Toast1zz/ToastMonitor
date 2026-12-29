@@ -48,6 +48,7 @@ struct PopoverHomeView: View {
     @ObservedObject private var codexQuota = CodexQuotaClient.shared
     @ObservedObject private var ccQuota = CommandCodeQuotaClient.shared
     @ObservedObject private var grokQuota = GrokQuotaClient.shared
+    @ObservedObject private var vercelPass = VercelTokenPassClient.shared
     @ObservedObject private var antigravity = AntigravityQuotaClient.shared
     @ObservedObject private var claudeQuota = ClaudeQuotaClient.shared
     @ObservedObject private var deepseek: DeepSeekBillingClient
@@ -544,6 +545,7 @@ struct PopoverHomeView: View {
         case "codex": codexStatusRow
         case "cc": commandCodeStatusRow
         case "grok": grokStatusRow
+        case "vercel": vercelStatusRow
         case "antigravity": antigravityStatusRow
         case "router": routerStatusRow
         default: deepseekStatusRow
@@ -570,6 +572,7 @@ struct PopoverHomeView: View {
             ("cc", "Command Code", .quota, AccountConnection.commandCode),
             ("grok", "Grok", .quota, AccountConnection.grok),
             ("antigravity", "Antigravity", .quota, AccountConnection.antigravity),
+            ("vercel", "Vercel Token Pass", .quota, AccountConnection.vercel),
             ("router", "OpenRouter", .balance, AccountConnection.openRouter),
             ("deepseek", "DeepSeek", .balance, AccountConnection.deepSeek),
         ]
@@ -866,6 +869,29 @@ struct PopoverHomeView: View {
                         windows: [window("Weekly", state.usedPercent, reset: state.resetAt,
                                          duration: state.windowSeconds.map(Int64.init) ?? 7 * 86400)].compactMap { $0 },
                         problem: state.error.map { RowProblem.from(service: name, error: $0, accountKey: "grok") })
+    }
+
+    /// The team's Token Pass. Plus has no 5-hour limit, so it shows one bar.
+    private var vercelStatusRow: some View {
+        let state = vercelPass.state
+        let name = "Vercel Token Pass"
+        let status: String
+        if state.error != nil {
+            status = "Error"
+        } else if let pass = state.pass {
+            status = "\(Format.money(pass.monthlyRemaining)) left"
+        } else {
+            status = state.hasNoPlan ? "No active plan" : state.configured ? "Loading" : "Not configured"
+        }
+        let windows = [
+            window("5h", state.pass?.fiveHourUsedPercent, reset: state.pass?.fiveHourResetAt,
+                   duration: VercelTokenPassClient.windowSeconds),
+            window("Monthly", state.pass?.monthlyUsedPercent, reset: state.pass?.monthlyResetAt,
+                   duration: 30 * 86400),
+        ].compactMap { $0 }
+        return quotaRow(name: name, status: status, tint: TMDesign.vercel,
+                        lastSync: state.lastSync, windows: windows,
+                        problem: state.error.map { RowProblem.from(service: name, error: $0, accountKey: "vercel") })
     }
 
     /// Antigravity's bars are `displayLimits`: Gemini's 5h and Weekly, then

@@ -132,6 +132,7 @@ final class QuotaAlertManager: ObservableObject {
             CommandCodeQuotaClient.shared.objectWillChange.eraseToAnyPublisher(),
             GrokQuotaClient.shared.objectWillChange.eraseToAnyPublisher(),
             AntigravityQuotaClient.shared.objectWillChange.eraseToAnyPublisher(),
+            VercelTokenPassClient.shared.objectWillChange.eraseToAnyPublisher(),
             OpenRouterClient.shared.objectWillChange.eraseToAnyPublisher(),
             AppState.shared.objectWillChange.eraseToAnyPublisher(),
         ]
@@ -301,6 +302,10 @@ final class QuotaAlertManager: ObservableObject {
                 readings.append(.init(id: "antigravity-\(model.label)", name: "Antigravity \(model.label)",
                                       remaining: model.remaining, resetAt: model.resetAt))
             }
+        }
+        if let pass = VercelTokenPassClient.shared.state.pass, let used = pass.monthlyUsedPercent {
+            readings.append(.init(id: "vercel-token-pass", name: "Vercel Token Pass",
+                                  remaining: 100 - used, resetAt: pass.monthlyResetAt))
         }
         let router = OpenRouterClient.shared.state
         if OpenRouterClient.shared.hasKey,

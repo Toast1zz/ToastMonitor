@@ -19,7 +19,7 @@ A native macOS menu-bar monitor for AI coding usage. It reads the local logs of 
 **The panel** separates what you used from what you have left:
 
 - **Usage** — pick Today, 7 Days, 30 Days or All Time. You get the token total, what you actually spent, what the same calls would cost at API list prices, and the share of each tool. The period switch sits inside this card because it changes only these numbers.
-- **Quota** — one bar per subscription window (Claude 5h and weekly, OpenCode Go, Codex, Command Code, Grok, Antigravity) with its reset countdown. The darker part of each track shows how much of the window's time has passed, so a bar that runs past it means you are using the quota faster than time.
+- **Quota** — one bar per subscription window (Claude 5h and weekly, OpenCode Go, Codex, Command Code, Grok, Antigravity, Vercel Token Pass) with its reset countdown. The darker part of each track shows how much of the window's time has passed, so a bar that runs past it means you are using the quota faster than time.
 - **Balance** — OpenRouter and DeepSeek prepaid credit, one short line each. An account gets its own highlighted line only when it will run out within about a week at your recent pace, is empty, or cannot be read.
 - **Activity** — the last 24 weeks as a heatmap, or the last 60 days as a trend line.
 
@@ -75,6 +75,7 @@ All quotas are built in; no opencode-quota install is needed.
 - **Codex** (opt-in) — off on a fresh install; an existing database keeps it on. The ChatGPT plan's usage, read with the login Codex keeps in `~/.codex/auth.json` (never copied). Turn it on under `Settings → Accounts`.
 - **Command Code** (experimental) — paste your Studio session cookie in `Settings → Accounts`; it is kept only in the Keychain. The billing endpoint is not a public API and may change.
 - **Antigravity** (on by default) — model quota pools read from Antigravity or `agy` running on this Mac. Turn it off under `Settings → Accounts`, or add your Google subscription under `Settings → Accounts → Subscriptions` to show its plan name.
+- **Vercel Token Pass** — the 5h (Token Pass only; Plus has none) and monthly allowance of your Vercel team, shared by all its members and keys. Paste an AI Gateway API key in `Settings → Accounts`; it is kept only in the Keychain.
 - **OpenRouter** — key and credit snapshots every 60 seconds while the panel is open, every 5 minutes otherwise. The key lives only in the Keychain.
 - **DeepSeek** — balance, plus account-wide spend for Platform logins, including other devices ([connect guide](docs/connect-deepseek.md)).
 

@@ -165,6 +165,7 @@ struct SubscriptionSettingsSection: View {
                     Text("ChatGPT / Codex").tag("openai")
                     Text("Grok / X Subscription").tag("grok")
                     Text("Google AI / Antigravity").tag("google")
+                    Text("Vercel Token Pass").tag("vercel")
                 }
                 DatePicker("Start date", selection: $startDate, displayedComponents: .date)
                 Toggle("Has end date", isOn: $hasEndDate)
@@ -277,6 +278,7 @@ struct SubscriptionSettingsSection: View {
         case "openai", "chatgpt", "codex": return ToolKind.codex.symbol
         case "grok": return "x.circle.fill"
         case "google": return "a.circle.fill"
+        case "vercel": return "triangle.fill"
         default: return "calendar"
         }
     }
@@ -289,6 +291,7 @@ struct SubscriptionSettingsSection: View {
         case "openai", "chatgpt", "codex": return TMDesign.openAI
         case "grok": return TMDesign.grok
         case "google": return TMDesign.antigravity
+        case "vercel": return TMDesign.vercel
         default: return .gray
         }
     }

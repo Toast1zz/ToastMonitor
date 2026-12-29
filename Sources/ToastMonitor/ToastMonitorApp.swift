@@ -235,7 +235,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Exercise every credential read used during a normal launch.
             // Report presence and latency only; never write key material.
             let accounts = ["or-keys", OpenCodeGoClient.workspaceAccount, OpenCodeGoClient.apiKeyAccount,
-                            CommandCodeQuotaClient.keychainAccount, DeepSeekBillingClient.keychainAccount]
+                            CommandCodeQuotaClient.keychainAccount, VercelTokenPassClient.keychainAccount,
+                            DeepSeekBillingClient.keychainAccount]
             let lines = accounts.map { account in
                 let started = CFAbsoluteTimeGetCurrent()
                 let present = KeychainStore.get(account: account) != nil
@@ -584,6 +585,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CommandCodeQuotaClient.shared.start()
         GrokQuotaClient.shared.start()
         AntigravityQuotaClient.shared.start()
+        VercelTokenPassClient.shared.start()
         DeepSeekBillingClient.shared.start()
         HermesRemoteClient.shared.start()
         QuotaAlertManager.shared.start()

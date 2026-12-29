@@ -75,7 +75,8 @@ private struct AccountStatus {
 enum PopoverAccountRows {
     static let accounts: [(key: String, title: String)] = [
         ("claude", "Claude"), ("go", "OpenCode Go"), ("codex", "Codex"),
-        ("cc", "Command Code"), ("grok", "Grok"), ("antigravity", "Antigravity"), ("router", "OpenRouter"), ("deepseek", "DeepSeek"),
+        ("cc", "Command Code"), ("grok", "Grok"), ("antigravity", "Antigravity"),
+        ("vercel", "Vercel Token Pass"), ("router", "OpenRouter"), ("deepseek", "DeepSeek"),
     ]
 
     static var keys: [String] { accounts.map(\.key) }
@@ -106,7 +107,7 @@ struct AccountsSettingsSection: View {
     static let quotaRowsChanged = Notification.Name("tmQuotaRowsChanged")
 
     private enum CredentialTarget: Equatable {
-        case openCodeGo, openRouter, commandCode
+        case openCodeGo, openRouter, commandCode, vercel
     }
 
     @ObservedObject private var app = AppState.shared
@@ -116,6 +117,7 @@ struct AccountsSettingsSection: View {
     @ObservedObject private var ccQuota = CommandCodeQuotaClient.shared
     @ObservedObject private var codexQuota = CodexQuotaClient.shared
     @ObservedObject private var grokQuota = GrokQuotaClient.shared
+    @ObservedObject private var vercelPass = VercelTokenPassClient.shared
     @ObservedObject private var antigravity = AntigravityQuotaClient.shared
     @ObservedObject private var deepseek = DeepSeekBillingClient.shared
     @AppStorage(CodexPlanName.customNameKey) private var codexName = ""
@@ -127,11 +129,13 @@ struct AccountsSettingsSection: View {
     @State private var showGoForm = false
     @State private var showORForm = false
     @State private var showCCForm = false
+    @State private var showVercelForm = false
     @State private var goWS = ""
     @State private var goKey = ""
     @State private var orKey = ""
     @State private var orAppend = false
     @State private var ccCookie = ""
+    @State private var vercelKey = ""
     @State private var pendingClear: CredentialTarget?
     /// Last save/clear outcome per account, shown inside that account only.
     @State private var message: [String: (text: String, failed: Bool)] = [:]
@@ -208,6 +212,13 @@ struct AccountsSettingsSection: View {
                     }
                 }
             }
+            account("vercel", "Vercel Token Pass", symbol: "triangle.fill", color: TMDesign.vercel,
+                    status: vercelStatus) {
+                credentials(configured: vercelPass.state.configured,
+                            canClear: AccountConnection.vercel,
+                            label: "API key",
+                            change: { showVercelForm = true }, clear: { pendingClear = .vercel })
+            }
             account("router", "OpenRouter", symbol: ToolKind.openrouter.symbol, color: ToolKind.openrouter.color,
                     status: routerStatus) {
                 credentials(configured: orClient.hasKey,
@@ -266,9 +277,17 @@ struct AccountsSettingsSection: View {
                 ccCookie = ""
             }
         }
+        .onChange(of: showVercelForm) { open in
+            if open {
+                if message["vercel"]?.failed == true { message["vercel"] = nil }
+            } else {
+                vercelKey = ""
+            }
+        }
         .sheet(isPresented: $showGoForm) { goSheet }
         .sheet(isPresented: $showORForm) { openRouterSheet }
         .sheet(isPresented: $showCCForm) { commandCodeSheet }
+        .sheet(isPresented: $showVercelForm) { vercelSheet }
         .confirmationDialog("Clear saved credentials?", isPresented: Binding(
             get: { pendingClear != nil },
             set: { if !$0 { pendingClear = nil } })) {
@@ -370,6 +389,13 @@ struct AccountsSettingsSection: View {
         if let error = ccQuota.state.error, error.kind != .notConfigured { return .error }
         guard ccQuota.state.configured else { return AccountStatus("Not connected") }
         return AccountStatus(ccQuota.state.planName ?? "Connected")
+    }
+
+    private var vercelStatus: AccountStatus {
+        let state = vercelPass.state
+        if state.error != nil { return .error }
+        guard state.configured else { return AccountStatus("Not connected") }
+        return AccountStatus(state.hasNoPlan ? "No active plan" : "Connected")
     }
 
     private var routerStatus: AccountStatus {
@@ -477,6 +503,23 @@ struct AccountsSettingsSection: View {
         }
     }
 
+    private var vercelSheet: some View {
+        credentialSheet(title: "Vercel AI Gateway API Key",
+                        note: "Stored in your macOS Keychain and used only to query quota.",
+                        key: "vercel", saveTitle: "Save",
+                        canSave: !vercelKey.trimmed.isEmpty,
+                        cancel: { showVercelForm = false }, save: saveVercel) {
+            LabeledContent("API key") {
+                SecureField("API key", text: $vercelKey, prompt: Text("vck_..."))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.leading)
+                    .font(.system(size: TMType.body, design: .monospaced))
+                    .frame(width: 240)
+            }
+        }
+    }
+
     private func credentialSheet<Fields: View>(title: String, note: String, key: String,
                                                saveTitle: String, canSave: Bool,
                                                cancel: @escaping () -> Void,
@@ -566,12 +609,29 @@ struct AccountsSettingsSection: View {
         }
     }
 
+    private func saveVercel() {
+        let key = vercelKey.trimmed
+        guard !busyKeys.contains("vercel") else { return }
+        busyKeys.insert("vercel")
+        Task { @MainActor in
+            defer { busyKeys.remove("vercel") }
+            if await vercelPass.provision(apiKey: key) {
+                showVercelForm = false
+                message["vercel"] = ("Key saved", false)
+            } else {
+                message["vercel"] = (vercelPass.state.error?.message ?? "Save failed (Keychain unavailable)", true)
+            }
+        }
+    }
+
     private var clearMessage: String {
         switch pendingClear {
         case .openCodeGo:
             return "ToastMonitor will stop showing OpenCode Go quota until credentials are set up again."
         case .commandCode:
             return "ToastMonitor will remove the saved Command Code session from Keychain and stop showing its quota."
+        case .vercel:
+            return "ToastMonitor will remove the saved Vercel API key from Keychain and stop showing Token Pass quota."
         case .openRouter, nil:
             return "ToastMonitor will remove the saved OpenRouter keys from Keychain and stop showing the balance."
         }
@@ -609,6 +669,15 @@ struct AccountsSettingsSection: View {
                     message["cc"] = ("Session cleared", false)
                 } else {
                     message["cc"] = (ccQuota.state.error?.message ?? "Keychain delete failed", true)
+                }
+            case .vercel:
+                guard !busyKeys.contains("vercel") else { return }
+                busyKeys.insert("vercel")
+                defer { busyKeys.remove("vercel") }
+                if await vercelPass.clear() {
+                    message["vercel"] = ("Key cleared", false)
+                } else {
+                    message["vercel"] = (vercelPass.state.error?.message ?? "Keychain delete failed", true)
                 }
             }
         }
