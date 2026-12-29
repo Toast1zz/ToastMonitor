@@ -99,6 +99,8 @@ enum TMDesign {
     /// xAI's brand is black on white (white on black in dark), so Grok
     /// follows the label color and stays monochrome in both appearances.
     static let grok = Color(nsColor: .labelColor)
+    /// Vercel's brand is black on white too.
+    static let vercel = Color(nsColor: .labelColor)
     /// Google / Gemini brand blue, lightened in dark mode.
     static let antigravity = brand(0x4285F4, dark: 0x8AB4F8)
 

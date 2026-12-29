@@ -301,4 +301,56 @@ final class CredentialLifecycleTests: XCTestCase {
         XCTAssertEqual(Array(cookies.suffix(2)), ["cookie=B", "cookie=B"])
     }
 
+    func testVercelKeepsLastReadingOnFailureAndClearRemovesIt() async throws {
+        let (_, configuration) = fixture()
+        KeychainStore.readImpl = { _, _ in (errSecSuccess, "vck_test") }
+        var authorization: [String] = []
+        var status = 200
+        CredentialResponseProtocol.handler = { request in
+            authorization.append(request.request.value(forHTTPHeaderField: "Authorization") ?? "")
+            request.respond(#"{"token_pass":{"granted":"5","remaining":"4","window":null}}"#, status: status)
+        }
+        let client = VercelTokenPassClient(configuration: configuration)
+        let saved = await client.provision(apiKey: " vck_test\n")
+        XCTAssertTrue(saved)
+        try await wait { client.state.lastSync > 0 }
+        XCTAssertEqual(authorization, ["Bearer vck_test"])
+        XCTAssertEqual(try XCTUnwrap(client.state.pass?.monthlyUsedPercent), 20, accuracy: 0.001)
+
+        status = 401
+        client.refresh(force: true)
+        try await wait { client.state.error != nil }
+        XCTAssertEqual(client.state.error?.kind, .rejected)
+        XCTAssertNotNil(client.state.pass)
+
+        let cleared = await client.clear()
+        XCTAssertTrue(cleared)
+        XCTAssertEqual(client.state, VercelTokenPassClient.State())
+    }
+
+    func testVercelClearDiscardsPendingResponse() async throws {
+        let (_, configuration) = fixture()
+        KeychainStore.readImpl = { _, _ in (errSecSuccess, "vck_test") }
+        var pending: [CredentialResponseProtocol] = []
+        CredentialResponseProtocol.handler = { pending.append($0) }
+        let client = VercelTokenPassClient(configuration: configuration)
+        let saved = await client.provision(apiKey: "vck_test")
+        XCTAssertTrue(saved)
+        try await wait { pending.count == 1 }
+        let cleared = await client.clear()
+        XCTAssertTrue(cleared)
+        pending[0].respond(#"{"token_pass":{"granted":"5","remaining":"4","window":null}}"#)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(client.state, VercelTokenPassClient.State())
+    }
+
+    func testVercelRejectsMalformedKeyWithoutSaving() async {
+        let (_, configuration) = fixture()
+        var writes = 0
+        KeychainStore.writeImpl = { _, _, _ in writes += 1; return errSecSuccess }
+        let client = VercelTokenPassClient(configuration: configuration)
+        let saved = await client.provision(apiKey: "two words")
+        XCTAssertFalse(saved)
+        XCTAssertEqual(writes, 0)
+    }
 }

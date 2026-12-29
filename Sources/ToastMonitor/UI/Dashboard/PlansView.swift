@@ -13,6 +13,7 @@ struct PlansView: View {
     @ObservedObject private var orClient = OpenRouterClient.shared
     @ObservedObject private var ccQuota = CommandCodeQuotaClient.shared
     @ObservedObject private var grokQuota = GrokQuotaClient.shared
+    @ObservedObject private var vercelPass = VercelTokenPassClient.shared
     @ObservedObject private var antigravity = AntigravityQuotaClient.shared
     @ObservedObject private var deepseek = DeepSeekBillingClient.shared
     @AppStorage(QuotaWindow.showsRemainingKey) private var showsRemaining = false
@@ -28,7 +29,7 @@ struct PlansView: View {
     }
 
     private enum QuotaID: String, Identifiable {
-        case claude, codex, antigravity, grok, commandCode, openCodeGo
+        case claude, codex, antigravity, grok, commandCode, openCodeGo, vercel
         var id: String { rawValue }
     }
 
@@ -39,6 +40,7 @@ struct PlansView: View {
     private var deepseekConnected: Bool { AccountConnection.deepSeek }
     private var ccConnected: Bool { AccountConnection.commandCode }
     private var grokConnected: Bool { AccountConnection.grok }
+    private var vercelConnected: Bool { AccountConnection.vercel }
     private var antigravityConnected: Bool { AccountConnection.antigravity }
 
     private var isTabActive: Bool {
@@ -60,6 +62,7 @@ struct PlansView: View {
         if grokConnected { ids.append(.grok) }
         if ccConnected { ids.append(.commandCode) }
         if goConnected { ids.append(.openCodeGo) }
+        if vercelConnected { ids.append(.vercel) }
         return ids
     }
 
@@ -70,6 +73,7 @@ struct PlansView: View {
          (ccConnected, "Command Code"),
          (grokConnected, "Grok"),
          (antigravityConnected, "Antigravity"),
+         (vercelConnected, "Vercel Token Pass"),
          (orConnected, "OpenRouter"),
          (deepseekConnected, "DeepSeek")]
             .filter { !$0.0 }.map(\.1)
@@ -92,6 +96,7 @@ struct PlansView: View {
         if goConnected, goClient.state.error != nil { count += 1 }
         if ccConnected, ccQuota.state.error != nil { count += 1 }
         if grokConnected, grokQuota.state.error != nil { count += 1 }
+        if vercelConnected, vercelPass.state.error != nil { count += 1 }
         if antigravityConnected,
            antigravity.state.error != nil,
            !(antigravity.state.lastSync > 0 && antigravity.state.error == AntigravityQuotaClient.notRunning) {
@@ -208,6 +213,7 @@ struct PlansView: View {
         case .grok: grokRow
         case .commandCode: ccRow
         case .openCodeGo: goRow
+        case .vercel: vercelRow
         }
     }
 
@@ -333,6 +339,42 @@ struct PlansView: View {
             footnote: parts.isEmpty ? nil : parts.joined(separator: " · "),
             refresh: { grokQuota.refresh(force: true) },
             openSettings: { openAccountSettings(expandAccount: "grok") }
+        )
+    }
+
+    private var vercelRow: some View {
+        let state = vercelPass.state
+        let pass = state.pass
+        let windows = [
+            pass?.fiveHourUsedPercent.map {
+                makeWindow(label: "5h", usedPercent: $0, resetAt: pass?.fiveHourResetAt,
+                           duration: VercelTokenPassClient.windowSeconds)
+            },
+            pass?.monthlyUsedPercent.map {
+                makeWindow(label: "Monthly", usedPercent: $0, resetAt: pass?.monthlyResetAt, duration: 30 * 86400)
+            },
+        ].compactMap { $0 }
+        let footnote: String?
+        if let pass, pass.monthlyUsedPercent == nil {
+            footnote = "Allowance left: \(Format.money(pass.monthlyRemaining))"
+        } else {
+            footnote = state.hasNoPlan ? "No active plan" : nil
+        }
+
+        return PlanQuotaRow(
+            title: "Vercel Token Pass",
+            planName: nil,
+            symbol: "triangle.fill",
+            color: TMDesign.vercel,
+            accountKey: "vercel",
+            isLoading: state.isLoading && state.lastSync <= 0,
+            error: state.error,
+            lastSync: state.lastSync,
+            now: now,
+            windows: windows,
+            footnote: footnote,
+            refresh: { vercelPass.refresh(force: true) },
+            openSettings: { openAccountSettings(expandAccount: "vercel") }
         )
     }
 

@@ -271,6 +271,7 @@ final class AppState: ObservableObject {
         if AccountConnection.commandCode { CommandCodeQuotaClient.shared.refresh(force: true) }
         GrokQuotaClient.shared.refresh(force: true)
         AntigravityQuotaClient.shared.refresh(force: true)
+        if AccountConnection.vercel { VercelTokenPassClient.shared.refresh(force: true) }
         HermesRemoteClient.shared.poll()
         DeviceSync.shared.syncAll()
     }
